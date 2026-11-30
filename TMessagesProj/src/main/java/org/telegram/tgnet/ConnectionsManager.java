@@ -406,12 +406,24 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int sendRequestSync(final TLObject object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+        if (getUserConfig().isLocalMode()) {
+            // 本地离线模式（§3.1）：同步发送路径同款静默丢弃。
+            return 0;
+        }
         final int requestToken = lastRequestToken.getAndIncrement();
         sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
         return requestToken;
     }
 
     public int sendRequest(final TLObject object, final RequestDelegate onComplete, final RequestDelegateTimestamp onCompleteTimestamp, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+        if (getUserConfig().isLocalMode()) {
+            // 本地离线模式（§3.1）：静默丢弃——不入队、不回调 delegate。
+            // 回调缺席是原生「请求被取消」的既有语义，各调用点均可容忍；
+            // 伪造 error 回调反而会让部分 delegate 弹错或走异常分支。
+            // FileLoader / MediaDataController / typing / 已读回执的外发
+            // 最终都汇入此处，一并覆盖。
+            return 0;
+        }
         final int requestToken = lastRequestToken.getAndIncrement();
         Utilities.stageQueue.postRunnable(() -> {
             sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
@@ -790,6 +802,15 @@ public class ConnectionsManager extends BaseController {
     }
 
     public void setAppPaused(final boolean value, final boolean byScreenState) {
+        if (getUserConfig().isLocalMode() && !value) {
+            // 本地离线模式（§3.2）：闩锁——无论外部想 resume 还是 pause，
+            // 本地账号一律按 paused 走原逻辑，永不调 native_resumeNetwork。
+            // 写在方法内才挡得住 LaunchActivity.onResume 等所有恢复尝试。
+            // value 为 final 不能改写，故以 value=true 递归一次后返回
+            // （递归调用因 value==true 不再进入本分支）。
+            setAppPaused(true, byScreenState);
+            return;
+        }
         if (!byScreenState) {
             appPaused = value;
             if (BuildVars.LOGS_ENABLED) {
