@@ -658,6 +658,11 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int getConnectionState() {
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地模式：网络层被总闸关停，连接状态永远到不了 Connected，
+            // 标题栏会一直显示 Connecting；本地模式直接报已连接。
+            return ConnectionStateConnected;
+        }
         if (connectionState == ConnectionStateConnected && isUpdating) {
             return ConnectionStateUpdating;
         }
