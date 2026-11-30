@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ContactsController;
+import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
@@ -13,6 +14,9 @@ import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 
@@ -493,6 +497,88 @@ public class LocalMode {
         long fromUserId = getSpeaker(dialogId);
         int date = params.scheduleDate != 0 ? params.scheduleDate : nowSec();
         addLocalMessage(dialogId, fromUserId, params.message, date, params.entities);
+    }
+
+    // ------------------------------------------------------------------
+    // v3：内置简体中文语言包。assets/zh_hans.xml 为 Telegram 官方翻译平台
+    // 导出的完整语言文件（文件头 LanguageCode=zh_hans）。走 LocaleController
+    // 的公开入口 applyLanguageFile(File, int)（LocaleController.java L1044）：
+    // 它校验文件头三键、把文件拷进 files 目录、注册语言并 applyLanguage
+    // 持久化，重启自动保持，故只需成功应用一次（prefs 标记防重复）。
+    // ------------------------------------------------------------------
+    private static final String KEY_ZH_APPLIED = "zh_applied";
+
+    public void applyChineseLanguage(int account) {
+        try {
+            if (getPrefs().getBoolean(KEY_ZH_APPLIED, false)) {
+                return;
+            }
+            Context context = ApplicationLoader.applicationContext;
+            if (context == null) {
+                return;
+            }
+            File tmpFile = new File(context.getCacheDir(), "zh_hans.xml");
+            InputStream in = null;
+            FileOutputStream out = null;
+            try {
+                in = context.getAssets().open("zh_hans.xml");
+                out = new FileOutputStream(tmpFile);
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                out.flush();
+            } finally {
+                if (out != null) {
+                    try {
+                        out.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            // getInstance() 无参版已核实（LocaleController.java L561）。
+            if (LocaleController.getInstance().applyLanguageFile(tmpFile, account)) {
+                getPrefs().edit().putBoolean(KEY_ZH_APPLIED, true).commit();
+            }
+        } catch (Exception e) {
+            // 语言包应用失败不许影响主流程：保持现状，下次调用再试。
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v3：「本地助手」改自己的资料：名字 + 是否会员（Premium 星标）。
+    // self 即 UserConfig 的 currentUser（getCurrentUser() 已核实，
+    // UserConfig.java L256）。改完必须同步三处：内存（putUser）、
+    // 库（putUsersAndChats）、账号配置（saveConfig），否则重启回退。
+    // flags 存在位经 fixUserFlags 收口（premium 为布尔位，自动回写）。
+    // ------------------------------------------------------------------
+    public boolean updateSelfProfile(String name, boolean premium) {
+        try {
+            TLRPC.User user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            if (user == null) {
+                return false;
+            }
+            if (name != null && name.trim().length() > 0) {
+                user.first_name = name.trim();
+            }
+            user.premium = premium;
+            fixUserFlags(user);
+            MessagesController.getInstance(currentAccount).putUser(user, false);
+            ArrayList<TLRPC.User> users = new ArrayList<>();
+            users.add(user);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
+            UserConfig.getInstance(currentAccount).saveConfig(false);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------------
