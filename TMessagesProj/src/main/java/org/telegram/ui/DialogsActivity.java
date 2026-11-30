@@ -13427,8 +13427,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     if (name.length() == 0) {
                         return;
                     }
-                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                    long newUserId = org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
                             .addLocalContact(name, premiumCheck.isChecked(), 0);
+                    // 让新联系人立刻出现在对话列表（空对话），并给用户一个明确反馈。
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).ensureDialog(newUserId);
+                    android.widget.Toast.makeText(context, "已添加联系人：" + name, android.widget.Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
                 .show();
