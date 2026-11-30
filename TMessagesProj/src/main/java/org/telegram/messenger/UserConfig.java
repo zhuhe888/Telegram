@@ -36,6 +36,9 @@ public class UserConfig extends BaseController {
     public int lastBroadcastId = -1;
     public int contactsSavedCount;
     public long clientUserId;
+    // 本地离线模式标记（LOCAL-MODE-DESIGN §0）：仅 slot 0 由 LocalMode.ensureSeeded 置位。
+    // 标记不存在 / 为 false = 原版行为，补丁可回滚。
+    public boolean localMode;
     public int lastContactsSyncTime;
     public int lastHintsSyncTime;
     public boolean draftsLoaded;
@@ -147,6 +150,7 @@ public class UserConfig extends BaseController {
                         editor.putInt("selectedAccount", selectedAccount);
                     }
                     editor.putBoolean("registeredForPush", registeredForPush);
+                    editor.putBoolean("local_mode", localMode);
                     editor.putInt("lastSendMessageId", lastSendMessageId);
                     editor.putInt("contactsSavedCount", contactsSavedCount);
                     editor.putInt("lastBroadcastId", lastBroadcastId);
@@ -247,6 +251,15 @@ public class UserConfig extends BaseController {
         }
     }
 
+    /** 本地离线模式判定：所有守卫只认这个口（按账号实例取，R10）。 */
+    public boolean isLocalMode() {
+        return localMode;
+    }
+
+    public void setLocalMode(boolean value) {
+        localMode = value;
+    }
+
     public String getClientPhone() {
         synchronized (sync) {
             return currentUser != null && currentUser.phone != null ? currentUser.phone : "";
@@ -299,6 +312,7 @@ public class UserConfig extends BaseController {
                 selectedAccount = preferences.getInt("selectedAccount", 0);
             }
             registeredForPush = preferences.getBoolean("registeredForPush", false);
+            localMode = preferences.getBoolean("local_mode", false);
             lastSendMessageId = preferences.getInt("lastSendMessageId", -210000);
             contactsSavedCount = preferences.getInt("contactsSavedCount", 0);
             lastBroadcastId = preferences.getInt("lastBroadcastId", -1);
@@ -460,6 +474,12 @@ public class UserConfig extends BaseController {
     }
 
     public void clearConfig() {
+        if (isLocalMode()) {
+            // 本地账号没有服务端会话；手点「退出登录」走到这里会连本地库
+            // 一起灭（R4）。本地模式的重置走 LocalMode.resetLocalData()，
+            // 不经 clearConfig。本守卫按账号实例判定，不影响其他账号位真登出。
+            return;
+        }
         getPreferences().edit().clear().apply();
 
         sharingMyLocationUntil = 0;

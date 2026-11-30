@@ -53,6 +53,7 @@ import androidx.core.view.inputmethod.InputContentInfoCompat;
 
 import org.json.JSONObject;
 import org.telegram.messenger.audioinfo.AudioInfo;
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.messenger.support.SparseLongArray;
 import org.telegram.messenger.utils.EphemeralMessagesHelper;
 import org.telegram.messenger.utils.tlutils.AmountUtils;
@@ -4439,6 +4440,15 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void sendMessage(SendMessageParams sendMessageParams) {
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地离线模式（§5.3）：纯文本转 LocalMode 本地落盘；
+            // 非纯文本（媒体/文件/投票等）第一期直接吞掉，不走原发送链
+            // （原链会造负 id 发送中消息并试图联网，本地模式两者皆禁）。
+            if (LocalMode.isPlainTextMessage(sendMessageParams)) {
+                LocalMode.getInstance(currentAccount).sendLocalTextMessage(sendMessageParams);
+            }
+            return;
+        }
         final SendMessageChatArguments sendMessageChatArguments = sendMessageParams.sendMessageChatArguments != null ?
                 sendMessageParams.sendMessageChatArguments : SendMessageChatArguments.EMPTY;
         String message = sendMessageParams.message;
