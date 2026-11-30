@@ -419,6 +419,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         ApplicationLoader.postInitApplication();
         AndroidUtilities.checkDisplaySize(this, getResources().getConfiguration());
         currentAccount = UserConfig.selectedAccount;
+        // 本地离线模式：给当前账号位种假账号（幂等；已激活/真账号不覆盖，判定在 ensureSeeded 内）。
+        // 必须在下方 isClientActivated 分流之前：分流只看 currentUser，
+        // 种号后 IntroActivity / LoginActivity 永不被实例化（§1.1 / §1.2）。
+        org.telegram.messenger.local.LocalMode.ensureSeeded(currentAccount);
         if (BuildVars.DEBUG_VERSION || BuildVars.DEBUG_PRIVATE_VERSION) {
             registerDebugThemeReceiver();
         }

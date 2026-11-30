@@ -44,6 +44,8 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.messenger.R;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
@@ -684,7 +686,14 @@ public class GroupCreateFinalActivity extends BaseFragment implements Notificati
                 createAfterUpload = true;
             } else {
                 showEditDoneProgress(true);
-                reqId = getMessagesController().createChat(editText.getText().toString(), selectedContacts, null, chatType, forImport, currentGroupCreateLocation, currentGroupCreateAddress, ttlPeriod, GroupCreateFinalActivity.this);
+                if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                    // 本地离线模式（§5.2）：换成本地落盘，再手动发 chatDidCreated，
+                    // 本页观察者收到后自动进群聊页并关页，原生流程原样复用。
+                    long chatId = LocalMode.getInstance(currentAccount).createLocalGroup(editText.getText().toString(), selectedContacts);
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.chatDidCreated, chatId);
+                } else {
+                    reqId = getMessagesController().createChat(editText.getText().toString(), selectedContacts, null, chatType, forImport, currentGroupCreateLocation, currentGroupCreateAddress, ttlPeriod, GroupCreateFinalActivity.this);
+                }
             }
         });
 
@@ -723,7 +732,14 @@ public class GroupCreateFinalActivity extends BaseFragment implements Notificati
                     if (delegate != null) {
                         delegate.didStartChatCreation();
                     }
-                    getMessagesController().createChat(editText.getText().toString(), selectedContacts, null, chatType, forImport, currentGroupCreateLocation, currentGroupCreateAddress, ttlPeriod, GroupCreateFinalActivity.this);
+                    if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                        // 本地离线模式（§5.2）：同 6.2 同款包裹。本地模式无头像上传，
+                        // 本路径实际走不到，仍同拦防漏。
+                        long chatId = LocalMode.getInstance(currentAccount).createLocalGroup(editText.getText().toString(), selectedContacts);
+                        NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.chatDidCreated, chatId);
+                    } else {
+                        getMessagesController().createChat(editText.getText().toString(), selectedContacts, null, chatType, forImport, currentGroupCreateLocation, currentGroupCreateAddress, ttlPeriod, GroupCreateFinalActivity.this);
+                    }
                 }
                 showAvatarProgress(false, true);
                 avatarEditor.setImageDrawable(null);

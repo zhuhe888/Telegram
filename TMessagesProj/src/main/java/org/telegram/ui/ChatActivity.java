@@ -1731,6 +1731,7 @@ public class ChatActivity extends BaseFragment implements
 
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
+    private final static int local_speaker = 76;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -3750,6 +3751,8 @@ public class ChatActivity extends BaseFragment implements
                             finishFragment();
                         }
                     }
+                } else if (id == local_speaker) {
+                    showLocalSpeakerPicker();
                 } else if (id == view_as_topics) {
                     if (getUserConfig().getClientUserId() == dialog_id) {
                         getMessagesController().setSavedViewAs(true);
@@ -4386,6 +4389,11 @@ public class ChatActivity extends BaseFragment implements
                     }
                 });
                 muteItemGap = headerItem.lazilyAddColoredGap();
+            }
+            if (getUserConfig().isLocalMode()) {
+                // 本地离线模式（§5.3）：顶栏菜单加一项「以…身份发送」，
+                // 点击分发见 7.3 的 onItemClick 新分支。
+                headerItem.lazilyAddSubItem(local_speaker, R.drawable.msg_callback, "以…身份发送");
             }
             if (currentChat != null) {
                 headerItem.lazilyAddSubItem(open_direct, R.drawable.msg_markunread, getString(R.string.ChannelOpenDirect));
@@ -10078,6 +10086,46 @@ public class ChatActivity extends BaseFragment implements
         }
         headerItem.setAlpha(collapsed ? 0f : 1f);
         headerItem.setClickable(!collapsed);
+    }
+
+    // 本地离线模式（§5.3）：发言人选择。私聊可选 [self、对方]；
+    // 群聊列 ChatFull.participants 全部成员（含 self）。选中即写 prefs，
+    // 发送时由 LocalMode.sendLocalTextMessage 按 dialog_id 取回。
+    // 当前发言人名字后标「（当前）」。
+    private void showLocalSpeakerPicker() {
+        android.content.Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        org.telegram.messenger.local.LocalMode localMode =
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+        final ArrayList<Long> speakerIds = new ArrayList<>();
+        if (dialog_id > 0) {
+            // 私聊：我方 self + 对方。
+            speakerIds.add(getUserConfig().getClientUserId());
+            speakerIds.add(dialog_id);
+        } else {
+            // 群聊：ChatFull.participants 全部成员。
+            // 打开群聊时 ChatFull 应已由原生链加载；为空则直接放弃（不造假数据）。
+            TLRPC.ChatFull chatFull = getMessagesController().getChatFull(-dialog_id);
+            if (chatFull == null || chatFull.participants == null || chatFull.participants.participants == null) {
+                return;
+            }
+            for (TLRPC.ChatParticipant participant : chatFull.participants.participants) {
+                speakerIds.add(participant.user_id);
+            }
+        }
+        long currentSpeaker = localMode.getSpeaker(dialog_id);
+        CharSequence[] items = new CharSequence[speakerIds.size()];
+        for (int i = 0; i < speakerIds.size(); i++) {
+            TLRPC.User user = getMessagesController().getUser(speakerIds.get(i));
+            String name = user != null ? UserObject.getUserName(user) : String.valueOf(speakerIds.get(i));
+            items[i] = speakerIds.get(i) == currentSpeaker ? name + "（当前）" : name;
+        }
+        new android.app.AlertDialog.Builder(context)
+                .setTitle("以…身份发送")
+                .setItems(items, (dialog, which) -> localMode.setSpeaker(dialog_id, speakerIds.get(which)))
+                .show();
     }
 
     /** The chat's menu (collapsed in the action bar with the sidebar) as a menu of its own from the sidebar's button. */

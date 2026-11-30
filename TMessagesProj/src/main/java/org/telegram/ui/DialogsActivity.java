@@ -75,6 +75,7 @@ import android.view.ViewTreeObserver;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.Interpolator;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -4678,6 +4679,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         floatingButton3 = new FragmentFloatingButton(context, resourceProvider);
         contentView.addView(floatingButton3, FragmentFloatingButton.createDefaultLayoutParams());
         floatingButton3.setOnClickListener(v -> {
+            if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                // 本地离线模式（§5.1）：FAB 改弹三项菜单，不走联系人选择器原逻辑。
+                showLocalCreateMenu();
+                return;
+            }
             if (parentLayout != null && parentLayout.isInPreviewMode()) {
                 finishPreviewFragment();
                 return;
@@ -13372,6 +13378,60 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 updateDialogsHint();
             }
         }, 0);
+    }
+
+    // 本地模式三项菜单：新建联系人 / 新建对话（选已有联系人）/ 新建群聊。
+    private void showLocalCreateMenu() {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        new android.app.AlertDialog.Builder(context)
+                .setItems(new CharSequence[]{"新建联系人", "新建对话", "新建群聊"}, (dialog, which) -> {
+                    if (which == 0) {
+                        showLocalNewContactDialog();
+                    } else if (which == 1) {
+                        // 复用原生联系人选择器选人进聊天页（§5.1）；
+                        // 空对话落盘走 LocalMode.ensureDialog（其内存侧同步为未决项 R-1）。
+                        openWriteContacts();
+                    } else {
+                        // 复用原生两段式建群（§5.2）：选人页 -> GroupCreateFinalActivity，
+                        // 最后一步已被 GroupCreateFinalActivity 定稿编辑换成本地落盘。
+                        // 构造形态与本文件既有调用一致（原文：new GroupCreateActivity(args)，args 为空 Bundle）。
+                        presentFragment(new GroupCreateActivity(new Bundle()));
+                    }
+                })
+                .show();
+    }
+
+    // 「新建联系人」小表单（§5.1）：名字 + 会员开关，不新建 Activity。
+    // 状态图标第一期不放（§6.3：仅已缓存 document 可选，属第五步）。
+    private void showLocalNewContactDialog() {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        final EditText nameEdit = new EditText(context);
+        nameEdit.setHint("名字");
+        layout.addView(nameEdit);
+        final CheckBox premiumCheck = new CheckBox(context);
+        premiumCheck.setText("会员（Premium 星标）");
+        layout.addView(premiumCheck);
+        new android.app.AlertDialog.Builder(context)
+                .setTitle("新建联系人")
+                .setView(layout)
+                .setPositiveButton("添加", (dialog, which) -> {
+                    String name = nameEdit.getText().toString().trim();
+                    if (name.length() == 0) {
+                        return;
+                    }
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .addLocalContact(name, premiumCheck.isChecked(), 0);
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void openWriteContacts() {
