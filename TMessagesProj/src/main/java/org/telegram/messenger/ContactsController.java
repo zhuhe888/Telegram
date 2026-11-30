@@ -2419,6 +2419,20 @@ public class ContactsController extends BaseController {
         if (user == null) {
             return;
         }
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地模式：原生添加联系人走 TL_contacts_addContact 网络请求，
+            // 会被本地总闸静默丢弃、回调永不触发；改走本地造人落盘。
+            String fullName = user.first_name == null ? "" : user.first_name;
+            if (user.last_name != null && user.last_name.length() > 0) {
+                fullName = (fullName + " " + user.last_name).trim();
+            }
+            if (fullName.length() == 0) {
+                fullName = user.phone != null && user.phone.length() > 0 ? user.phone : "未命名";
+            }
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                    .addLocalContact(fullName, user.premium, 0);
+            return;
+        }
 
         final TLRPC.TL_contacts_addContact req = new TLRPC.TL_contacts_addContact();
         req.id = getMessagesController().getInputUser(user);
