@@ -13380,25 +13380,27 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }, 0);
     }
 
-    // 本地模式三项菜单：新建联系人 / 新建对话（选已有联系人）/ 新建群聊。
+    // 本地模式四项菜单：新建联系人 / 新建对话（选已有联系人）/ 新建群聊 / 本地助手。
     private void showLocalCreateMenu() {
         Context context = getParentActivity();
         if (context == null) {
             return;
         }
         new android.app.AlertDialog.Builder(context)
-                .setItems(new CharSequence[]{"新建联系人", "新建对话", "新建群聊"}, (dialog, which) -> {
+                .setItems(new CharSequence[]{"新建联系人", "新建对话", "新建群聊", "本地助手"}, (dialog, which) -> {
                     if (which == 0) {
                         showLocalNewContactDialog();
                     } else if (which == 1) {
                         // 复用原生联系人选择器选人进聊天页（§5.1）；
                         // 空对话落盘走 LocalMode.ensureDialog（其内存侧同步为未决项 R-1）。
                         openWriteContacts();
-                    } else {
+                    } else if (which == 2) {
                         // 复用原生两段式建群（§5.2）：选人页 -> GroupCreateFinalActivity，
                         // 最后一步已被 GroupCreateFinalActivity 定稿编辑换成本地落盘。
                         // 构造形态与本文件既有调用一致（原文：new GroupCreateActivity(args)，args 为空 Bundle）。
                         presentFragment(new GroupCreateActivity(new Bundle()));
+                    } else {
+                        showLocalAssistantDialog();
                     }
                 })
                 .show();
@@ -13432,6 +13434,40 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     // 让新联系人立刻出现在对话列表（空对话），并给用户一个明确反馈。
                     org.telegram.messenger.local.LocalMode.getInstance(currentAccount).ensureDialog(newUserId);
                     android.widget.Toast.makeText(context, "已添加联系人：" + name, android.widget.Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // 「本地助手」小表单（v3）：改自己的资料——名字 + 我的会员开关。
+    // 预填当前 self 的名字/会员状态；落盘走 LocalMode.updateSelfProfile
+    // （内存/库/账号配置三处同步），结果用 Toast 反馈。
+    private void showLocalAssistantDialog() {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        TLRPC.User self = UserConfig.getInstance(currentAccount).getCurrentUser();
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        final EditText nameEdit = new EditText(context);
+        nameEdit.setHint("我的名字");
+        if (self != null && self.first_name != null) {
+            nameEdit.setText(self.first_name);
+        }
+        layout.addView(nameEdit);
+        final CheckBox premiumCheck = new CheckBox(context);
+        premiumCheck.setText("我的会员（Premium 星标）");
+        premiumCheck.setChecked(self != null && self.premium);
+        layout.addView(premiumCheck);
+        new android.app.AlertDialog.Builder(context)
+                .setTitle("本地助手")
+                .setView(layout)
+                .setPositiveButton("保存", (dialog, which) -> {
+                    String name = nameEdit.getText().toString().trim();
+                    boolean ok = org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .updateSelfProfile(name, premiumCheck.isChecked());
+                    android.widget.Toast.makeText(context, ok ? "我的资料已更新" : "保存失败", android.widget.Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
                 .show();

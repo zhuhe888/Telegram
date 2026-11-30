@@ -423,6 +423,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         // 必须在下方 isClientActivated 分流之前：分流只看 currentUser，
         // 种号后 IntroActivity / LoginActivity 永不被实例化（§1.1 / §1.2）。
         org.telegram.messenger.local.LocalMode.ensureSeeded(currentAccount);
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地模式：首启在本机套用随包的简体中文语言包（方法内有防重复标记）。
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).applyChineseLanguage(currentAccount);
+        }
         if (BuildVars.DEBUG_VERSION || BuildVars.DEBUG_PRIVATE_VERSION) {
             registerDebugThemeReceiver();
         }
