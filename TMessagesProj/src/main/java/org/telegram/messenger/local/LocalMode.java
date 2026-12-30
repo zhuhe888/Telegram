@@ -122,6 +122,32 @@ public class LocalMode {
         // putUsersAndChats(List, List, boolean, boolean) 已核实（MessagesStorage.java L11480）；
         // 按定稿口径传空集合不传 null（内部判空亦可容忍 null，见 VERIFIED）。
         MessagesStorage.getInstance(account).putUsersAndChats(users, new ArrayList<>(), true, false);
+        // phase1：仅在首次种号时铺示例数据（联系人 + 私聊 + 群聊），
+        // 让冷启动主界面有内容可看；老用户升级不重复铺、不动已有数据。
+        getInstance(account).seedExamples();
+    }
+
+    // phase1 种子示例：3 个联系人（小红带会员星标）、2 个有消息的私聊、
+    // 1 个演示群。全部走与 UI 相同的造人/建群/发消息入口，落盘与内存
+    // 同步口径一致；失败不许影响进主界面。
+    private void seedExamples() {
+        try {
+            int now = nowSec();
+            long xiaoming = addLocalContact("小明", false, 0);
+            long xiaohong = addLocalContact("小红", true, 0);
+            long aqiang = addLocalContact("阿强", false, 0);
+            addLocalMessage(xiaoming, xiaoming, "你好，这是本地演示消息", now - 3600, null);
+            addLocalMessage(xiaoming, selfId(), "收到，本地模式运行正常", now - 3540, null);
+            addLocalMessage(xiaohong, xiaohong, "离线也能聊天，飞行模式可用", now - 1800, null);
+            ArrayList<Long> members = new ArrayList<>();
+            members.add(xiaoming);
+            members.add(xiaohong);
+            members.add(aqiang);
+            long groupId = createLocalGroup("演示群聊", members);
+            addLocalMessage(-groupId, xiaoming, "大家好，这是本地群聊", now, null);
+        } catch (Exception e) {
+            // 种子示例只是演示内容，失败保持空列表即可。
+        }
     }
 
     // ------------------------------------------------------------------
@@ -251,44 +277,77 @@ public class LocalMode {
         MessagesStorage.getInstance(currentAccount).putContacts(contacts, false);
         // loadContacts(boolean, long) 已核实（ContactsController.java L1508）。
         ContactsController.getInstance(currentAccount).loadContacts(true, 0);
+        // phase1 第一验收项：新建联系人立刻在对话列表显示（空对话，
+        // 库 + 内存同步）。放在造人入口内，所有调用方自动受益。
+        ensureDialog(user.id);
         return user.id;
     }
 
     // ------------------------------------------------------------------
-    // §4.3 空对话上列表（可选路径）：putMessages 也会自动建对话行，
-    // 只有「先上列表、暂无消息」时才需要走这里。
+    // §4.3 空对话上列表：putMessages 也会自动建对话行，但「先上列表、
+    // 暂无消息」（新建联系人/群、选人进聊天页）必须走这里。
     // notify_settings 必须给实例：TL_dialog.serialize 无条件调用，null 即 NPE。
+    //
+    // phase1 修 R-1（v3 硬伤：新建后列表不显示）：旧版只 putDialogs 写库，
+    // 没同步 MessagesController 内存的 dialogs_dict / allDialogs，而对话
+    // 列表渲染读的是内存，所以本会话内看不见、重启后才出现。本版补齐
+    // 内存同步（putLocalDialogIfNeed，范式照 putDraftDialogIfNeed），
+    // 并把 putDialogs 的 check 改为 1（库里已有行则跳过，绝不以
+    // top_message=0 的空行 REPLACE 掉已有对话状态）。
+    // 幂等：内存已有该对话时只补库行存在性，不动其状态。
     // ------------------------------------------------------------------
     public void ensureDialog(long dialogId) {
-        TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
-        dialog.id = dialogId;
-        dialog.peer = peerForDialog(dialogId);
-        dialog.top_message = 0;
-        dialog.read_inbox_max_id = 0;
-        dialog.read_outbox_max_id = 0;
-        dialog.unread_count = 0;
-        dialog.notify_settings = new TLRPC.TL_peerNotifySettings();
+        if (dialogId == 0) {
+            return;
+        }
+        MessagesController messagesController = MessagesController.getInstance(currentAccount);
+        TLRPC.Dialog existing = messagesController.dialogs_dict.get(dialogId);
+        TLRPC.TL_dialog dialog;
+        if (existing instanceof TLRPC.TL_dialog) {
+            dialog = (TLRPC.TL_dialog) existing;
+        } else {
+            if (dialogId < 0 && messagesController.getChat(-dialogId) == null) {
+                // 本地模式只有普通群（dialogId = -chatId）；查不到 chat 的
+                // 负 id（加密对话等）不造行，避免列表出现无主对话。
+                return;
+            }
+            dialog = new TLRPC.TL_dialog();
+            dialog.id = dialogId;
+            dialog.peer = peerForDialog(dialogId);
+            dialog.top_message = 0;
+            dialog.read_inbox_max_id = 0;
+            dialog.read_outbox_max_id = 0;
+            dialog.unread_count = 0;
+            // 新建空对话先按「刚刚」排到列表顶部，立即可见可点；
+            // 库行 date 由 putDialogsInternal 按消息算（无消息 = 0），
+            // 重启后该空对话沉到列表底部但仍在，发首条消息即正常排序。
+            dialog.last_message_date = nowSec();
+            dialog.notify_settings = new TLRPC.TL_peerNotifySettings();
+        }
         // TL_messages_dialogs 已核实存在（TLRPC.java L51941）；其 dialogs / users /
         // chats 字段为 messages_Dialogs 基类的 ArrayList<Dialog/User/Chat> 且已初始化
         // （TLRPC.java L51914 起），直接 add 即可。
         TLRPC.TL_messages_dialogs wrapper = new TLRPC.TL_messages_dialogs();
         wrapper.dialogs.add(dialog);
         if (dialogId > 0) {
-            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(dialogId);
+            TLRPC.User user = messagesController.getUser(dialogId);
             if (user != null) {
                 wrapper.users.add(user);
             }
         } else {
-            TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(-dialogId);
+            TLRPC.Chat chat = messagesController.getChat(-dialogId);
             if (chat != null) {
                 wrapper.chats.add(chat);
             }
         }
-        // putDialogs(messages_Dialogs, int) 已核实（MessagesStorage.java L18303）。
-        MessagesStorage.getInstance(currentAccount).putDialogs(wrapper, 0);
-        // 未决项 R-1：内存侧 dialogs_dict / allDialogs 同步未做，
-        // 参照 MessagesController.putDraftDialogIfNeed 范式补齐；
-        // 未补前空对话在重启后必现，本会话内靠重进列表页从库重载。
+        // putDialogs(messages_Dialogs, int) 已核实（MessagesStorage.java L18303）；
+        // check=1 语义为「dialogs 表已有该 did 则跳过」（putDialogsInternal
+        // L17666 起核实），保证重复调用不冲掉已有 top_message / 未读数。
+        MessagesStorage.getInstance(currentAccount).putDialogs(wrapper, 1);
+        if (existing == null) {
+            // 内存同步：dialogs_dict + allDialogs + sortDialogs + 通知列表。
+            messagesController.putLocalDialogIfNeed(dialog);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -343,6 +402,9 @@ public class LocalMode {
         // updateChatInfo(ChatFull, boolean) 已核实（MessagesStorage.java L7766）。
         MessagesStorage.getInstance(currentAccount).updateChatInfo(chatFull, false);
 
+        // phase1 第一验收项：建群当场同步空对话进列表（库 + 内存），
+        // 不等占位消息的异步 id 分配回调，返回列表立即可见可点。
+        ensureDialog(-chatId);
         // 占位服务消息：保证群立即出现在对话列表（§4.5 建议），
         // 同时 putMessages 会自动建好群对话行（dialogId = -chatId）。
         addLocalChatCreateMessage(chatId, title, memberIds);
