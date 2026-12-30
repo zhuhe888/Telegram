@@ -21,7 +21,10 @@
 
     <uses-permission android:name="android.permission.READ_CLIPBOARD"/>
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 本地离线模式（phase1）：不声明 INTERNET 权限，操作系统层保证全 App
+         零网络出口（等价永久飞行模式）；ConnectionsManager 守卫是第二层。
+         将来若要恢复真账号联网，把下一行注释去掉即可。 -->
+    <!-- <uses-permission android:name="android.permission.INTERNET" /> -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
