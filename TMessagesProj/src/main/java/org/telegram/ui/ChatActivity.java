@@ -2841,6 +2841,13 @@ public class ChatActivity extends BaseFragment implements
 
         dialog_id_Long = dialog_id;
 
+        if (getUserConfig().isLocalMode() && dialog_id != 0) {
+            // 本地离线模式（phase1）：打开聊天页即保证该对话在列表里
+            // （库 + 内存同步，幂等）。覆盖「新建对话选人进页、没发消息
+            // 就返回」时列表里没有这一条的问题。
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).ensureDialog(dialog_id);
+        }
+
         transitionAnimationGlobalIndex = NotificationCenter.getGlobalInstance().setAnimationInProgress(transitionAnimationGlobalIndex, new int[0]);
 
         if (currentUser != null && Build.VERSION.SDK_INT < 23) {
