@@ -10198,6 +10198,21 @@ public class MessagesController extends BaseController implements NotificationCe
         }
     }
 
+    // 本地离线模式（phase1）：把本地新建的空对话同步进内存三件套
+    // （dialogs_dict / allDialogs / 排序）并通知列表刷新，范式照
+    // putDraftDialogIfNeed。allDialogs 为 protected，LocalMode 在
+    // org.telegram.messenger.local 子包无法直接访问，故收口在此。
+    // 已存在则什么都不做（幂等，绝不覆盖已有对话的 top_message 等状态）。
+    public void putLocalDialogIfNeed(TLRPC.Dialog dialog) {
+        if (dialog == null || dialogs_dict.indexOfKey(dialog.id) >= 0) {
+            return;
+        }
+        dialogs_dict.put(dialog.id, dialog);
+        allDialogs.add(dialog);
+        sortDialogs(null);
+        getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload, true);
+    }
+
     public void removeDraftDialogIfNeed(long dialogId) {
         TLRPC.Dialog dialog = dialogs_dict.get(dialogId);
         if (dialog != null && dialog.top_message == 0) {
