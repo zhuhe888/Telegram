@@ -619,10 +619,10 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
     @Override
     public boolean onFragmentCreate() {
         updateRows(false);
-        getMessagesController().loadRemoteFilters(true);
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) getMessagesController().loadRemoteFilters(true);
         getNotificationCenter().addWeakObserver(this, NotificationCenter.dialogFiltersUpdated);
         getNotificationCenter().addWeakObserver(this, NotificationCenter.suggestedFiltersLoaded);
-        if (getMessagesController().suggestedFilters.isEmpty()) {
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getMessagesController().suggestedFilters.isEmpty()) {
             getMessagesController().loadSuggestedFilters();
         }
         return super.onFragmentCreate();
@@ -718,6 +718,10 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
         orderChanged = false;
         getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);
         getMessagesStorage().saveDialogFiltersOrder();
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            if (done != null) done.run();
+            return;
+        }
         TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();
         ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();
         for (int a = 0, N = filters.size(); a < N; a++) {
@@ -1044,6 +1048,12 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
                             builder.setMessage(LocaleController.getString(R.string.FilterDeleteAlert));
                             builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
                             builder.setPositiveButton(LocaleController.getString(R.string.Delete), (dialog2, which2) -> {
+                                if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                                    getMessagesController().removeFilter(filter);
+                                    getMessagesStorage().deleteDialogFilter(filter);
+                                    updateRows(true);
+                                    return;
+                                }
                                 AlertDialog progressDialog = null;
                                 if (getParentActivity() != null) {
                                     progressDialog = new AlertDialog(getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
