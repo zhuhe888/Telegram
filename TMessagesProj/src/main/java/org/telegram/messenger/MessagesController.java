@@ -8051,11 +8051,18 @@ public class MessagesController extends BaseController implements NotificationCe
                 localFull.notify_settings = new TLRPC.TL_peerNotifySettings();
                 localFull.common_chats_count = 0;
                 localFull.blocked = false;
+                // phase3：本地通话按钮可见（点击改选时长落记录，不进 VoIP）。
+                localFull.phone_calls_available = true;
+                localFull.video_calls_available = true;
                 userFull = localFull;
                 fullUsers.put(user.id, userFull);
                 getMessagesStorage().updateUserInfo(userFull, false);
-            } else if (userFull.user == null) {
-                userFull.user = user;
+            } else {
+                if (userFull.user == null) {
+                    userFull.user = user;
+                }
+                userFull.phone_calls_available = true;
+                userFull.video_calls_available = true;
             }
             loadingFullUsers.remove(user.id);
             loadedFullUsers.put(user.id, System.currentTimeMillis());
