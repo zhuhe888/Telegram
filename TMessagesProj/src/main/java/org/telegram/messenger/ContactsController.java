@@ -1605,11 +1605,20 @@ public class ContactsController extends BaseController {
                 boolean reloadContacts = false;
                 for (int a = 0; a < contactsArr.size(); a++) {
                     TLRPC.TL_contact contact = contactsArr.get(a);
-                    if (MessagesController.getInstance(currentAccount).getUser(contact.user_id) == null && contact.user_id != getUserConfig().getClientUserId()) {
-                        contactsArr.remove(a);
-                        a--;
-                        reloadContacts = true;
-                    }
+                        TLRPC.User contactUser = MessagesController.getInstance(currentAccount).getUser(contact.user_id);
+                        if (contactUser != null && getUserConfig().isLocalMode()) {
+                            contactUser.contact = true;
+                            if (contact.mutual) {
+                                contactUser.mutual_contact = true;
+                            }
+                        }
+                        if (contactUser == null && contact.user_id != getUserConfig().getClientUserId()) {
+                            contactsArr.remove(a);
+                            a--;
+                            // fix-phase2bugs：本地模式没有服务器可重载，缺失 user
+                            // 只跳过该条，禁止 finalReloadContacts 无效循环。
+                            reloadContacts = !getUserConfig().isLocalMode();
+                        }
                 }
 //                loadContacts(false, 0);
 //                if (BuildVars.LOGS_ENABLED) {
