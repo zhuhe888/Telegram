@@ -548,6 +548,52 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
             return;
         }
 
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地模式（fix-history）：全局消息搜索读本地 DB，不等 searchGlobal 回调；
+            // waitingResponseCount 必须减一，否则搜索页永远停在 loading。
+            lastMessagesSearchString = query;
+            lastMessagesSearchFilterFlags = currentMessagesFilter.flags;
+            lastReqId++;
+            final int localReqId = lastReqId;
+            MessagesStorage.getInstance(currentAccount).searchLocalMessages(0, query, 0, 100, messages -> {
+                if (localReqId != lastReqId || searchId > 0 && searchId != lastSearchId) {
+                    return;
+                }
+                waitingResponseCount--;
+                currentMessagesQuery = query;
+                searchResultMessages.clear();
+                for (int a = 0; a < messages.size(); a++) {
+                    MessageObject messageObject = new MessageObject(currentAccount, messages.get(a), false, true);
+                    messageObject.setQuery(query);
+                    searchResultMessages.add(messageObject);
+                }
+                searchWas = true;
+                messagesSearchEndReached = true;
+                if (searchId > 0) {
+                    lastMessagesSearchId = searchId;
+                    if (lastLocalSearchId != searchId) {
+                        searchResult.clear();
+                    }
+                    if (lastGlobalSearchId != searchId) {
+                        searchAdapterHelper.clear();
+                    }
+                }
+                searchAdapterHelper.mergeResults(searchResult, filtered2RecentSearchObjects);
+                if (delegate != null) {
+                    delegate.searchStateChanged(waitingResponseCount > 0, true);
+                    delegate.runResultsEnterAnimation();
+                }
+                globalSearchCollapsed = true;
+                phoneCollapsed = true;
+                forceLoadingMessages = false;
+                if (messagesEmptyLayout != null) {
+                    messagesEmptyLayout.setQuery(lastMessagesSearchString);
+                }
+                notifyDataSetChanged();
+            });
+            return;
+        }
+
         final TLRPC.TL_messages_searchGlobal req = new TLRPC.TL_messages_searchGlobal();
         req.broadcasts_only = (currentMessagesFilter.flags & 2) != 0;
         req.groups_only = (currentMessagesFilter.flags & 4) != 0;
@@ -1269,7 +1315,9 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
                     if (searchId != lastSearchId) {
                         return;
                     }
-                    if (needMessagesSearch != 2 && dialogsType != DialogsActivity.DIALOGS_TYPE_GROUPS_ONLY && dialogsType != DialogsActivity.DIALOGS_TYPE_CHANNELS_ONLY && delegate.getSearchForumDialogId() == 0) {
+                    // 本地模式不做服务器联系人搜索（本地对话/联系人已由 searchDialogsInternal 覆盖），
+                    // 直接减 waiting 计数，避免搜索页停在 loading。
+                    if (!UserConfig.getInstance(currentAccount).isLocalMode() && needMessagesSearch != 2 && dialogsType != DialogsActivity.DIALOGS_TYPE_GROUPS_ONLY && dialogsType != DialogsActivity.DIALOGS_TYPE_CHANNELS_ONLY && delegate.getSearchForumDialogId() == 0) {
                         searchAdapterHelper.queryServerSearch(
                             query,
                             true,
@@ -1298,7 +1346,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
 
             final String finalHashtag = hashtag;
 
-            if (finalHashtag != null) {
+            if (finalHashtag != null && !UserConfig.getInstance(currentAccount).isLocalMode()) {
                 waitingResponseCount++;
                 AndroidUtilities.runOnUIThread(searchHashtagRunnable = () -> {
                     searchHashtagRunnable = null;
