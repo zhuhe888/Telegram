@@ -11979,8 +11979,8 @@ public class MessagesController extends BaseController implements NotificationCe
                         if (chatFull != null && chatFull.participants != null
                                 && chatFull.participants.participants != null) {
                             int now = (int) (System.currentTimeMillis() / 1000);
-                            for (int a = 0; a < chatFull.participants.participants.size(); a++) {
-                                TLRPC.User member = getUser(chatFull.participants.participants.get(a).user_id);
+                            for (int p = 0; p < chatFull.participants.participants.size(); p++) {
+                                TLRPC.User member = getUser(chatFull.participants.participants.get(p).user_id);
                                 if (member != null && member.status != null
                                         && (member.status.expires > now || member.status.expires == -1000)) {
                                     onlines++;
