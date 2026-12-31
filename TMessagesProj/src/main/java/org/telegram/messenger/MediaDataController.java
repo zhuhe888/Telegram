@@ -3919,6 +3919,49 @@ public class MediaDataController extends BaseController {
             searchServerResultMessagesMap[1].clear();
             getNotificationCenter().postNotificationName(NotificationCenter.chatSearchResultsLoading, guid);
         }
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式（fix-history）：聊天内搜索读本地 DB，不等 messages.search 回调。
+            lastGuid = guid;
+            lastDialogId = dialogId;
+            lastMergeDialogId = 0;
+            lastSearchUser = user;
+            lastSearchChat = chat;
+            lastReplyMessageId = replyMessageId;
+            lastReaction = reaction;
+            lastSearchQuery = query;
+            messagesSearchEndReached[1] = true;
+            messagesSearchCount[1] = 0;
+            final int localMaxId = max_id;
+            final String localQuery = query;
+            getMessagesStorage().searchLocalMessages(dialogId, localQuery, localMaxId, 21, messages -> {
+                if (localMaxId == 0) {
+                    lastReturnedNum = 0;
+                    searchServerResultMessages.clear();
+                    searchServerResultMessagesMap[0].clear();
+                    searchServerResultMessagesMap[1].clear();
+                }
+                for (int a = 0; a < messages.size(); a++) {
+                    MessageObject messageObject = new MessageObject(currentAccount, messages.get(a), false, true);
+                    messageObject.setQuery(localQuery);
+                    searchServerResultMessages.add(messageObject);
+                    searchServerResultMessagesMap[0].put(messageObject.getId(), messageObject);
+                }
+                updateSearchResults();
+                messagesSearchEndReached[0] = messages.size() < 21;
+                messagesSearchCount[0] = searchServerResultMessages.size();
+                loadingMoreSearchMessages = false;
+                if (searchResultMessages.isEmpty()) {
+                    getNotificationCenter().postNotificationName(NotificationCenter.chatSearchResultsAvailable, guid, 0, getMask(), (long) 0, 0, 0, jumpToMessage);
+                } else {
+                    if (lastReturnedNum >= searchResultMessages.size()) {
+                        lastReturnedNum = searchResultMessages.size() - 1;
+                    }
+                    MessageObject messageObject = searchResultMessages.get(lastReturnedNum);
+                    getNotificationCenter().postNotificationName(NotificationCenter.chatSearchResultsAvailable, guid, messageObject.getId(), getMask(), messageObject.getDialogId(), lastReturnedNum, getSearchCount(), jumpToMessage);
+                }
+            });
+            return;
+        }
         final boolean isHashtag = query != null && (query.trim().startsWith("#") || query.trim().startsWith("$"));
         if (messagesSearchEndReached[0] && !messagesSearchEndReached[1] && mergeDialogId != 0) {
             queryWithDialog = mergeDialogId;
@@ -4165,7 +4208,8 @@ public class MediaDataController extends BaseController {
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("load media did " + dialogId + " count = " + count + " max_id " + max_id + " type = " + type + " cache = " + fromCache + " classGuid = " + classGuid);
         }
-        if (fromCache != 0 && TextUtils.isEmpty(query) || DialogObject.isEncryptedDialog(dialogId)) {
+        // 本地模式媒体列表读本地 DB，不等 messages.search 回调。
+        if (getUserConfig().isLocalMode() || fromCache != 0 && TextUtils.isEmpty(query) || DialogObject.isEncryptedDialog(dialogId)) {
             loadMediaDatabase(dialogId, count, max_id, min_id, type, topicId, tag, classGuid, isChannel, fromCache, requestIndex);
         } else {
             TLRPC.TL_messages_search req = new TLRPC.TL_messages_search();
@@ -7985,6 +8029,13 @@ public class MediaDataController extends BaseController {
     private boolean loadingDrafts;
 
     public void loadDraftsIfNeed() {
+        if (getUserConfig().isLocalMode()) {
+            // 草稿本就存本地 prefs（saveDraft 落盘），本地模式直接标记已加载，
+            // 不等 getAllDrafts 回调、loadingDrafts 不残留。
+            loadingDrafts = false;
+            getUserConfig().draftsLoaded = true;
+            return;
+        }
         if (getUserConfig().draftsLoaded || loadingDrafts) {
             return;
         }
@@ -8153,7 +8204,7 @@ public class MediaDataController extends BaseController {
         saveDraft(dialogId, threadId, draftMessage, replyToMessage, false);
 
         if (threadId == 0 || ChatObject.isForum(chat) || ChatObject.isMonoForum(chat)) {
-            if (!DialogObject.isEncryptedDialog(dialogId)) {
+            if (!DialogObject.isEncryptedDialog(dialogId) && !getUserConfig().isLocalMode()) {
                 TLRPC.TL_messages_saveDraft req = new TLRPC.TL_messages_saveDraft();
                 req.peer = getMessagesController().getInputPeer(dialogId);
                 if (req.peer == null) {
