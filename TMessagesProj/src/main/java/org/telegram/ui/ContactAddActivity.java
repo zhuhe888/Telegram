@@ -210,7 +210,11 @@ public class ContactAddActivity extends BaseFragment implements NotificationCent
                         user.contact = true;
                         final TLRPC.TL_textWithEntities note = noteField.getTextWithEntities();
                         getMessagesController().putUser(user, false);
-                        getContactsController().addContact(user, note, needAddException && checkShare);
+                        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).ensureLocalContact(user_id);
+                        } else {
+                            getContactsController().addContact(user, note, needAddException && checkShare);
+                        }
                         SharedPreferences preferences = MessagesController.getNotificationsSettings(currentAccount);
                         preferences.edit().putInt("dialog_bar_vis3" + user_id, 3).commit();
                         getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME);
@@ -480,6 +484,10 @@ public class ContactAddActivity extends BaseFragment implements NotificationCent
                     getString(R.string.UserSuggestBirthdayButton),
                     null,
                     birthday -> {
+                        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                            presentFragment(ChatActivity.of(user_id), true);
+                            return;
+                        }
                         final TLRPC.TL_users_suggestBirthday req = new TLRPC.TL_users_suggestBirthday();
                         req.id = getMessagesController().getInputUser(user_id);
                         req.birthday = birthday;
