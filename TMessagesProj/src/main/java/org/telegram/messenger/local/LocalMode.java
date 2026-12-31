@@ -51,8 +51,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.Locale;
-import java.util.zip.ZipEntry;
+    import java.util.Locale;
+    import java.util.concurrent.CountDownLatch;
+    import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.security.MessageDigest;
 import org.json.JSONArray;
@@ -330,9 +331,10 @@ public class LocalMode {
         users.add(user);
         MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
 
-        TLRPC.TL_contact contact = new TLRPC.TL_contact();
-        contact.user_id = user.id;
-        ArrayList<TLRPC.TL_contact> contacts = new ArrayList<>();
+            TLRPC.TL_contact contact = new TLRPC.TL_contact();
+            contact.user_id = user.id;
+            contact.mutual = true;
+            ArrayList<TLRPC.TL_contact> contacts = new ArrayList<>();
         contacts.add(contact);
         // putContacts(ArrayList<TL_contact>, boolean) 已核实（MessagesStorage.java L8598）；
         // ContactsController 无 putContacts，落盘一律走 storage（VERIFIED UI 侧补核）。
@@ -436,7 +438,9 @@ public class LocalMode {
         chat.left = false;
         chat.kicked = false;
         chat.deactivated = false;
-        chat.migrated_to = null;
+            chat.migrated_to = null;
+            chat.default_banned_rights = new TLRPC.TL_chatBannedRights();
+            chat.flags |= 1 << 18; // FLAG_18 default_banned_rights
 
         MessagesController.getInstance(currentAccount).putChat(chat, false);
         ArrayList<TLRPC.Chat> chats = new ArrayList<>();
@@ -452,17 +456,23 @@ public class LocalMode {
         TLRPC.TL_chatParticipants participants = new TLRPC.TL_chatParticipants();
         participants.chat_id = chatId;
         participants.version = 1;
-        participants.participants.add(newParticipant(selfId, selfId, date));
+            TLRPC.TL_chatParticipantCreator creator = new TLRPC.TL_chatParticipantCreator();
+            creator.user_id = selfId;
+            participants.participants.add(creator);
         for (Long memberId : memberIds) {
             if (memberId == selfId) {
                 continue;
             }
             participants.participants.add(newParticipant(memberId, selfId, date));
         }
-        chatFull.participants = participants;
-        chatFull.notify_settings = new TLRPC.TL_peerNotifySettings();
-        // updateChatInfo(ChatFull, boolean) 已核实（MessagesStorage.java L7766）。
-        MessagesStorage.getInstance(currentAccount).updateChatInfo(chatFull, false);
+            chatFull.participants = participants;
+            chatFull.participants_count = participants.participants.size();
+            chatFull.notify_settings = new TLRPC.TL_peerNotifySettings();
+            // updateChatInfo(ChatFull, boolean) 已核实（MessagesStorage.java L7766）。
+            MessagesStorage.getInstance(currentAccount).updateChatInfo(chatFull, false);
+            // fix-phase2bugs：建群当场把 ChatFull 放进内存。旧版只落盘，
+            // loadFullChat 内存未命中时会合成空成员并覆盖落盘，群成员被清。
+            MessagesController.getInstance(currentAccount).putChatFull(chatFull);
 
         // phase1 第一验收项：建群当场同步空对话进列表（库 + 内存），
         // 不等占位消息的异步 id 分配回调，返回列表立即可见可点。
@@ -482,7 +492,111 @@ public class LocalMode {
     }
 
     // ------------------------------------------------------------------
-    // §5.3 消息构造规范：全项目唯一造消息处。
+        // fix-phase2bugs：保证某用户是本地联系人（contacts 表 + 内存标志 + 名单刷新）。
+        public void ensureLocalContact(long userId) {
+            if (userId == 0 || userId == selfId()) {
+                return;
+            }
+            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(userId);
+            if (user != null) {
+                user.contact = true;
+                user.mutual_contact = true;
+                fixUserFlags(user);
+                MessagesController.getInstance(currentAccount).putUser(user, false);
+                ArrayList<TLRPC.User> users = new ArrayList<>();
+                users.add(user);
+                MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
+            }
+            TLRPC.TL_contact contact = new TLRPC.TL_contact();
+            contact.user_id = userId;
+            contact.mutual = true;
+            ArrayList<TLRPC.TL_contact> contacts = new ArrayList<>();
+            contacts.add(contact);
+            MessagesStorage.getInstance(currentAccount).putContacts(contacts, false);
+            ContactsController.getInstance(currentAccount).loadContacts(true, 0);
+        }
+
+        // fix-phase2bugs：本地群加人。原生 addUserToChat 走网络请求，本地总闸
+        // 丢弃后成员不落盘、回调不回来，群聊加人后不可用；这里直接改
+        // ChatFull.participants + participants_count，落盘并通知各界面。
+        public boolean addUserToLocalGroup(long chatId, TLRPC.User user) {
+            try {
+                if (chatId == 0 || user == null) {
+                    return false;
+                }
+                MessagesController controller = MessagesController.getInstance(currentAccount);
+                TLRPC.Chat chat = controller.getChat(chatId);
+                if (chat == null) {
+                    return false;
+                }
+                controller.putUser(user, false);
+                TLRPC.ChatFull chatFull = controller.getChatFull(chatId);
+                if (chatFull == null) {
+                    // 内存未命中时先读本地 DB，绝不合成空成员覆盖。
+                    chatFull = MessagesStorage.getInstance(currentAccount)
+                            .loadChatInfo(chatId, false, new CountDownLatch(1), true, false);
+                }
+                if (chatFull == null) {
+                    TLRPC.TL_chatFull localFull = new TLRPC.TL_chatFull();
+                    localFull.id = chatId;
+                    localFull.about = "";
+                    TLRPC.TL_chatParticipants participants = new TLRPC.TL_chatParticipants();
+                    participants.chat_id = chatId;
+                    participants.version = 1;
+                    TLRPC.TL_chatParticipantCreator creator = new TLRPC.TL_chatParticipantCreator();
+                    creator.user_id = selfId();
+                    participants.participants.add(creator);
+                    localFull.participants = participants;
+                    localFull.notify_settings = new TLRPC.TL_peerNotifySettings();
+                    chatFull = localFull;
+                }
+                if (chatFull.participants == null) {
+                    TLRPC.TL_chatParticipants participants = new TLRPC.TL_chatParticipants();
+                    participants.chat_id = chatId;
+                    participants.version = 1;
+                    chatFull.participants = participants;
+                }
+                boolean exists = false;
+                for (TLRPC.ChatParticipant participant : chatFull.participants.participants) {
+                    if (participant.user_id == user.id) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    chatFull.participants.participants.add(newParticipant(user.id, selfId(), nowSec()));
+                    chatFull.participants.version++;
+                }
+                chatFull.participants_count = chatFull.participants.participants.size();
+                chat.participants_count = chatFull.participants_count;
+                controller.putChat(chat, false);
+                controller.putChatFull(chatFull);
+                ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+                chats.add(chat);
+                MessagesStorage.getInstance(currentAccount).putUsersAndChats(new ArrayList<>(), chats, true, false);
+                MessagesStorage.getInstance(currentAccount).updateChatInfo(chatFull, false);
+                ensureDialog(-chatId);
+                if (!exists) {
+                    TLRPC.TL_messageService message = new TLRPC.TL_messageService();
+                    fillMessageHeader(message, -chatId, selfId(), nowSec());
+                    TLRPC.TL_messageActionChatAddUser action = new TLRPC.TL_messageActionChatAddUser();
+                    action.users.add(user.id);
+                    message.action = action;
+                    putMessageWithAllocatedId(-chatId, message);
+                }
+                NotificationCenter.getInstance(currentAccount).postNotificationName(
+                        NotificationCenter.chatInfoDidLoad, chatFull, 0, false, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(
+                        NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_CHAT);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+            // ------------------------------------------------------------------
+        // §5.3 消息构造规范：全项目唯一造消息处。
     // id 恒正、对话内单调递增（§4.4 硬规则）；绝不用
     // UserConfig.getNewMessageId() 的负数发号器（R2：负 id 是「发送中」
     // 语义，会被启动时的 checkUnsentMessages 当待发消息处理）。
@@ -1070,11 +1184,22 @@ public class LocalMode {
                 String value = username.trim().replace("@", "");
                 user.username = value.length() > 0 ? value : null;
             }
-            if (phone != null) {
-                String value = phone.trim();
-                user.phone = value.length() > 0 ? value : null;
-            }
-            if (premium != null) {
+                if (phone != null) {
+                    String value = phone.trim().replace("+", "").replace(" ", "").replace("-", "");
+                    user.phone = value.length() > 0 ? value : null;
+                }
+                // fix-phase2bugs：有名字必显示名字。first 为空但 last 有值时
+                // 提升为 first，避免顶栏回退显示手机号。
+                if ((user.first_name == null || user.first_name.trim().length() == 0)
+                        && user.last_name != null && user.last_name.trim().length() > 0) {
+                    user.first_name = user.last_name.trim();
+                    user.last_name = "";
+                }
+                if (userId != selfId()) {
+                    user.contact = true;
+                    user.mutual_contact = true;
+                }
+                if (premium != null) {
                 user.premium = premium;
             }
             if (user.access_hash == 0) {
@@ -1085,9 +1210,11 @@ public class LocalMode {
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-            if (userId == selfId()) {
-                UserConfig.getInstance(currentAccount).saveConfig(false);
-            }
+                if (userId == selfId()) {
+                    UserConfig.getInstance(currentAccount).saveConfig(false);
+                } else {
+                    ensureLocalContact(userId);
+                }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.updateInterfaces,
                     MessagesController.UPDATE_MASK_NAME | MessagesController.UPDATE_MASK_AVATAR
@@ -1132,7 +1259,7 @@ public class LocalMode {
     // 本地加载、不走下载。故把选图缩放后写进 small/big 两个路径，
     // 再把 photo 对象挂到 user/chat 上落盘即可全线渲染。
     // ------------------------------------------------------------------
-    private boolean writeAvatarBitmap(Uri uri, File smallFile, File bigFile) {
+        private boolean writeAvatarBitmap(Uri uri, File... files) {
         InputStream in = null;
         try {
             Context context = ApplicationLoader.applicationContext;
@@ -1162,7 +1289,7 @@ public class LocalMode {
                         Math.max(1, Math.round(bitmap.getWidth() * scale)),
                         Math.max(1, Math.round(bitmap.getHeight() * scale)), true);
             }
-            for (File file : new File[]{smallFile, bigFile}) {
+                for (File file : files) {
                 if (file == null) {
                     continue;
                 }
@@ -1213,8 +1340,13 @@ public class LocalMode {
             photo.photo_small = avatarLocation(photoId, 'a');
             photo.photo_big = avatarLocation(photoId, 'c');
             FileLoader fileLoader = FileLoader.getInstance(currentAccount);
-            if (!writeAvatarBitmap(uri, fileLoader.getPathToAttach(photo.photo_small),
-                    fileLoader.getPathToAttach(photo.photo_big))) {
+                // fix-phase2bugs：small 渲染读 cache 目录、big 读 image 目录，
+                // 两处都写，避免头像改了列表/顶栏仍不显示。
+                if (!writeAvatarBitmap(uri,
+                        fileLoader.getPathToAttach(photo.photo_small, true),
+                        fileLoader.getPathToAttach(photo.photo_small),
+                        fileLoader.getPathToAttach(photo.photo_big, true),
+                        fileLoader.getPathToAttach(photo.photo_big))) {
                 return false;
             }
             user.photo = photo;
@@ -1226,9 +1358,11 @@ public class LocalMode {
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-            if (userId == selfId()) {
-                UserConfig.getInstance(currentAccount).saveConfig(false);
-            }
+                if (userId == selfId()) {
+                    UserConfig.getInstance(currentAccount).saveConfig(false);
+                } else {
+                    ensureLocalContact(userId);
+                }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
@@ -1252,8 +1386,11 @@ public class LocalMode {
             photo.photo_small = avatarLocation(photoId, 'a');
             photo.photo_big = avatarLocation(photoId, 'c');
             FileLoader fileLoader = FileLoader.getInstance(currentAccount);
-            if (!writeAvatarBitmap(uri, fileLoader.getPathToAttach(photo.photo_small),
-                    fileLoader.getPathToAttach(photo.photo_big))) {
+                if (!writeAvatarBitmap(uri,
+                        fileLoader.getPathToAttach(photo.photo_small, true),
+                        fileLoader.getPathToAttach(photo.photo_small),
+                        fileLoader.getPathToAttach(photo.photo_big, true),
+                        fileLoader.getPathToAttach(photo.photo_big))) {
                 return false;
             }
             chat.photo = photo;
@@ -1464,7 +1601,50 @@ public class LocalMode {
         return edit;
     }
 
-    /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、头像。 */
+        /**
+         * fix-phase2bugs：共用本地新建联系人表单。原生 NewContactBottomSheet
+         * 保存走网络 importContacts，本地总闸丢弃后名字/联系人都不落盘；
+         * 联系人页 FAB、搜索手机号新建、列表页新建统一走这里。
+         */
+        public void showAddContactDialog(BaseFragment fragment, String presetPhone, Runnable onDone) {
+            if (fragment == null || fragment.getParentActivity() == null) {
+                return;
+            }
+            android.app.Activity activity = fragment.getParentActivity();
+            LinearLayout layout = new LinearLayout(activity);
+            layout.setOrientation(LinearLayout.VERTICAL);
+            int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
+            layout.setPadding(pad, pad / 2, pad, 0);
+            EditText nameEdit = addEditField(activity, layout, "名字", "", 0);
+            EditText usernameEdit = addEditField(activity, layout, "用户名（飞机号，可空）", "", 0);
+            EditText phoneEdit = addEditField(activity, layout, "手机号（可空）",
+                    presetPhone == null ? "" : presetPhone, InputType.TYPE_CLASS_PHONE);
+            new AlertDialog.Builder(fragment.getParentActivity())
+                    .setTitle("新建联系人")
+                    .setView(layout)
+                    .setPositiveButton("保存", (dialog, which) -> {
+                        String name = nameEdit.getText().toString().trim();
+                        if (name.length() == 0) {
+                            Toast.makeText(fragment.getParentActivity(), "名字不能为空", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        long userId = addLocalContact(name,
+                                usernameEdit.getText().toString(),
+                                phoneEdit.getText().toString());
+                        if (userId == 0) {
+                            Toast.makeText(fragment.getParentActivity(), "新建联系人失败", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        Toast.makeText(fragment.getParentActivity(), "已添加联系人：" + name, Toast.LENGTH_SHORT).show();
+                        if (onDone != null) {
+                            onDone.run();
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        }
+
+        /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、头像。 */
     public void showEditUserDialog(BaseFragment fragment, long userId, Runnable onDone) {
         Activity activity = fragment != null ? fragment.getParentActivity() : null;
         // phase3：正常模式改自己资料弹封禁框（本地编辑表单统一收口）。
@@ -1479,10 +1659,11 @@ public class LocalMode {
         if (user == null && userId == selfId()) {
             user = UserConfig.getInstance(currentAccount).getCurrentUser();
         }
-        if (user == null) {
-            return;
-        }
-        LinearLayout layout = new LinearLayout(activity);
+            if (user == null) {
+                Toast.makeText(fragment.getParentActivity(), "联系人资料未加载，请返回重试", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            LinearLayout layout = new LinearLayout(activity);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
         layout.setPadding(pad, pad / 2, pad, 0);
@@ -1503,7 +1684,7 @@ public class LocalMode {
         ScrollView scrollView = new ScrollView(activity);
         scrollView.addView(layout);
         AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle(userId == selfId() ? "修改我的资料" : "修改对方资料")
+                .setTitle(userId == selfId() ? "更改我的资料" : "更改联系人资料")
                 .setView(scrollView)
                 .setPositiveButton("保存", (d, which) -> {
                     boolean ok = updateUserProfile(userId,
@@ -1566,7 +1747,7 @@ public class LocalMode {
         avatarButton.setText("更换群头像");
         layout.addView(avatarButton);
         AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle("修改群资料")
+                .setTitle("更改群资料")
                 .setView(layout)
                 .setPositiveButton("保存", (d, which) -> {
                     boolean ok = updateChatProfile(chatId, titleEdit.getText().toString());
@@ -2061,9 +2242,11 @@ public class LocalMode {
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-            if (userId == selfId()) {
-                UserConfig.getInstance(currentAccount).saveConfig(false);
-            }
+                if (userId == selfId()) {
+                    UserConfig.getInstance(currentAccount).saveConfig(false);
+                } else {
+                    ensureLocalContact(userId);
+                }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.userEmojiStatusUpdated, user);
             NotificationCenter.getInstance(currentAccount).postNotificationName(
