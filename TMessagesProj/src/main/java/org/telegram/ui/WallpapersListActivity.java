@@ -1074,6 +1074,12 @@ public class WallpapersListActivity extends BaseFragment implements Notification
     }
 
     private void loadWallpapers(boolean force) {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            fillWallpapersWithCustom();
+            if (progressDialog != null) progressDialog.dismiss();
+            if (listAdapter != null) listAdapter.notifyDataSetChanged();
+            return;
+        }
         long acc = 0;
         if (!force) {
             for (int a = 0, N = allWallPapers.size(); a < N; a++) {
