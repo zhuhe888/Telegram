@@ -29,6 +29,7 @@ import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
+import org.telegram.messenger.support.LongSparseIntArray;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -508,6 +509,20 @@ public class LocalMode {
             ArrayList<TLRPC.Message> messages = new ArrayList<>();
             messages.add(message);
             MessagesStorage.getInstance(currentAccount).putMessages(messages, true, false, false, 0, 0, 0);
+            if (message.out) {
+                // 本地发送即送达/已读：正 id + send_state=0 本就是已发送态，
+                // 再把 outbox_max 推到本条，气泡/列表直接双勾，不等服务器已读回执。
+                MessagesController controller = MessagesController.getInstance(currentAccount);
+                Integer prevOutbox = controller.dialogs_read_outbox_max.get(dialogId);
+                controller.dialogs_read_outbox_max.put(dialogId, Math.max(prevOutbox != null ? prevOutbox : 0, mid));
+                TLRPC.Dialog dialog = controller.dialogs_dict.get(dialogId);
+                if (dialog != null && dialog.read_outbox_max_id < mid) {
+                    dialog.read_outbox_max_id = mid;
+                }
+                LongSparseIntArray outbox = new LongSparseIntArray();
+                outbox.put(dialogId, mid);
+                MessagesStorage.getInstance(currentAccount).updateDialogsWithReadMessages(null, outbox, null, null, true);
+            }
             // MessageObject 四参构造已由官方调用点核实存在
             // （SendMessagesHelper.java L1895、MessagesController.java L10470）。
             MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
