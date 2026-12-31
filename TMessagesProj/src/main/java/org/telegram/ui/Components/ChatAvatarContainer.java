@@ -1518,6 +1518,11 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
             return;
         }
         int currentTime = ConnectionsManager.getInstance(currentAccount).getCurrentTime();
+        // phase3：本地群在线人数可由调试模式设定，优先于逐成员现算。
+        if (UserConfig.getInstance(currentAccount).isLocalMode() && info.online_count > 0) {
+            onlineCount = info.online_count;
+            return;
+        }
         if (info instanceof TLRPC.TL_chatFull || info instanceof TLRPC.TL_channelFull && info.participants_count <= 200 && info.participants != null) {
             for (int a = 0; a < info.participants.participants.size(); a++) {
                 TLRPC.ChatParticipant participant = info.participants.participants.get(a);
