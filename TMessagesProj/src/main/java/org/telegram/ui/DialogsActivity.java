@@ -651,8 +651,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     private String addToGroupAlertString;
     public boolean resetDelegate = true;
 
-    public static boolean[] dialogsLoaded = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
-    private boolean searching;
+        public static boolean[] dialogsLoaded = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
+        private static long lastLocalDialogsHealAt;
+        private boolean searching;
     private boolean searchWas;
     private boolean onlySelect;
     private boolean canSelectTopics;
@@ -2962,13 +2963,12 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             dialogsLoaded[currentAccount] = true;
         } else if (accountInstance.getUserConfig().isLocalMode()
                 && accountInstance.getMessagesController().getDialogs(0).isEmpty()
-                && !accountInstance.getMessagesController().isLoadingDialogs(0)
-                && !accountInstance.getMessagesController().isDialogsEndReached(0)) {
-            // fix-profile：静态 dialogsLoaded 已置 true 但内存列表为空
-            // （首次 cache 加载异常/空结果转服务器后永无回调等），
-            // 旧代码再也不重载、列表永久空白。本地模式直接重读本地 DB；
-            // endReached 已 true 说明本地确实无对话，不重复查。
-            accountInstance.getMessagesController().loadDialogs(0, 0, 100, true);
+                    && !accountInstance.getMessagesController().isLoadingDialogs(0)
+                    && System.currentTimeMillis() - lastLocalDialogsHealAt > 2000) {
+                // fix-phase2bugs：endReached 在本地空结果后恒 true，旧自愈
+                // 被它挡死，列表可永久空白。去掉该墙，改 2 秒节流重读 DB。
+                lastLocalDialogsHealAt = System.currentTimeMillis();
+                accountInstance.getMessagesController().loadDialogs(0, 0, 100, true);
         }
     }
 
@@ -10689,12 +10689,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
         if (getUserConfig().isLocalMode() && folderId == 0 && communityId == 0 && !onlySelect
                 && getMessagesController().getDialogs(0).isEmpty()
-                && !getMessagesController().isLoadingDialogs(0)
-                && !getMessagesController().isDialogsEndReached(0)) {
-            // fix-profile：闪退/重启后回到列表若内存对话为空且不在加载中，
-            // 主动重读本地 DB，避免永久空白（静态 dialogsLoaded 会挡住
-            // onFragmentCreate 的首次加载路径）。
-            getMessagesController().loadDialogs(0, 0, 100, true);
+                    && !getMessagesController().isLoadingDialogs(0)
+                    && System.currentTimeMillis() - lastLocalDialogsHealAt > 2000) {
+                // fix-phase2bugs：同 loadDialogs 自愈，去 endReached 墙 + 节流。
+                lastLocalDialogsHealAt = System.currentTimeMillis();
+                getMessagesController().loadDialogs(0, 0, 100, true);
         }
         checkListLoad(viewPage);
     }
