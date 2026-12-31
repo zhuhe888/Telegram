@@ -1237,6 +1237,12 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         if (account == UserConfig.selectedAccount || !UserConfig.isValidAccount(account)) {
             return;
         }
+        // impl3 §1.2：本地模式切到未激活位先种号，避免直达真登录页。
+        // 仅当源或目标是本地账号时种，真账号间切换不动。
+        if (UserConfig.getInstance(UserConfig.selectedAccount).isLocalMode()
+                || UserConfig.getInstance(account).isLocalMode()) {
+            org.telegram.messenger.local.LocalMode.ensureSeeded(account);
+        }
         switchingAccount = true;
 
         ConnectionsManager.getInstance(currentAccount).setAppPaused(true, false);
@@ -2877,7 +2883,12 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                             intent.removeExtra(EXTRA_ACTION_TOKEN);
                         }
                         if (code != null || UserConfig.getInstance(currentAccount).isClientActivated()) {
-                            if (phone != null || phoneHash != null) {
+                            // impl3 §1.2：取消删号深链本地拦截，不弹不可取消转圈等回调。
+                            if ((phone != null || phoneHash != null)
+                                    && UserConfig.getInstance(currentAccount).isLocalMode()) {
+                                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                                        .showLocalUnavailable(LaunchActivity.this);
+                            } else if (phone != null || phoneHash != null) {
                                 AlertDialog cancelDeleteProgressDialog = new AlertDialog(LaunchActivity.this, AlertDialog.ALERT_TYPE_SPINNER);
                                 cancelDeleteProgressDialog.setCanCancel(false);
                                 cancelDeleteProgressDialog.show();
@@ -3286,6 +3297,11 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     rightActionBarLayout.rebuildFragments(INavigationLayout.REBUILD_FLAG_REBUILD_LAST);
                 }
                 pushOpened = true;
+            } else if (scanQr && UserConfig.getInstance(currentAccount).isLocalMode()) {
+                // impl3 §1.2：扫码登录深链本地拦截，不进 QR 登录等回调。
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showLocalUnavailable(this);
+                pushOpened = true;
             } else if (scanQr) {
                 ActionIntroActivity fragment = new ActionIntroActivity(ActionIntroActivity.ACTION_TYPE_QR_LOGIN);
                 fragment.setQrLoginDelegate(code -> {
@@ -3312,7 +3328,14 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 }
                 pushOpened = true;
             } else if (!TextUtils.isEmpty(conferenceSlug)) {
-                GroupCallSheet.show(this, currentAccount, 0, conferenceSlug, progress);
+                // impl3：会议深链本地提示，不进群通话等回调。
+                if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .showLocalUnavailable(this);
+                    pushOpened = true;
+                } else {
+                    GroupCallSheet.show(this, currentAccount, 0, conferenceSlug, progress);
+                }
             } else if (newContact) {
                 final NewContactBottomSheet fragment = new NewContactBottomSheet(actionBarLayout.getLastFragment(), this);
                 if (newContactName != null) {
@@ -3330,9 +3353,16 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 }
                 pushOpened = true;
             } else if (showGroupVoip) {
+                // impl3：群通话深链本地提示，不打开真 GroupCallActivity。
+                if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .showLocalUnavailable(this);
+                    pushOpened = true;
+                } else {
                 GroupCallActivity.create(this, AccountInstance.getInstance(currentAccount), null, null, false, null);
                 if (GroupCallActivity.groupCallInstance != null) {
                     GroupCallActivity.groupCallUiVisible = true;
+                }
                 }
             } else if (newContactAlert) {
                 final BaseFragment lastFragment = actionBarLayout.getLastFragment();
@@ -3407,7 +3437,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 }
             }
         }
-        if (isVoipAnswerIntent) {
+        // impl3：voip/voip_answer intent 本地不打开真通话界面。
+        if (UserConfig.getInstance(currentAccount).isLocalMode() && (isVoipIntent || isVoipAnswerIntent)) {
+            // 本地无来电/进行中通话，静默收尾即可。
+        } else if (isVoipAnswerIntent) {
             if (intent != null && VOIP_ANSWER_TOKEN.equals(intent.getStringExtra(EXTRA_VOIP_ANSWER_TOKEN))) {
                 if (intent.hasExtra("group_call_invite_msg_id")) {
                     VoIPGroupNotification.answer(this, intentAccount[0], intent.getIntExtra("group_call_invite_msg_id", 0));
@@ -3427,6 +3460,12 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     }
 
     public void openEmailSettings(TL_account.Password currentPassword) {
+        // impl3 §1.2：改邮箱登录页本地拦截。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                    .showLocalUnavailable(this);
+            return;
+        }
         final LoginActivity loginActivity = new LoginActivity().changeEmail(() -> {
             Bulletin.LottieLayout layout = new Bulletin.LottieLayout(this, null);
             layout.setAnimation(R.raw.email_check_inbox);
