@@ -1034,6 +1034,7 @@ public class StarsIntroActivity extends GradientHeaderActivity implements Notifi
                 loading = stats == null || stats.status == null;
                 balance = stats != null && stats.status != null ? stats.status.current_balance.amount : 0;
             }
+            if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) loading = false;
             if (balance > lastBalance && lastBalance != -1) {
                 bounce();
             }
