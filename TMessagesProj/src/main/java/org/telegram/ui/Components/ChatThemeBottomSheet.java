@@ -457,6 +457,11 @@ public class ChatThemeBottomSheet extends BottomSheet implements NotificationCen
         if (chatActivity == null || checkingBoostsLevel || checkedBoostsLevel || boostsStatus != null) {
             return;
         }
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            checkedBoostsLevel = true;
+            updateState(true);
+            return;
+        }
         checkingBoostsLevel = true;
         chatActivity.getMessagesController().getBoostsController().getBoostsStats(chatActivity.getDialogId(), boostsStatus -> {
             this.boostsStatus = boostsStatus;
@@ -495,6 +500,14 @@ public class ChatThemeBottomSheet extends BottomSheet implements NotificationCen
 
     private void loadNext() {
         if (themesLoading) {
+            return;
+        }
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            themesLoading = false;
+            onDataLoaded(ChatThemeController.getInstance(currentAccount).getEmojiThemes(
+                ChatThemeController.THEME_LIST_WITH_DEFAULT |
+                ChatThemeController.THEME_LIST_WITH_EMOJI |
+                ChatThemeController.THEME_LIST_WITH_GIFTS));
             return;
         }
         ChatThemeController chatThemeController = ChatThemeController.getInstance(currentAccount);
