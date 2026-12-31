@@ -165,7 +165,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
 
     @Override
     public boolean onFragmentCreate() {
-        MessagesController.getInstance(currentAccount).loadSignUpNotificationsSettings();
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) MessagesController.getInstance(currentAccount).loadSignUpNotificationsSettings();
         loadExceptions(null);
 
         if (UserConfig.getActivatedAccountsCount() > 1) {
@@ -226,7 +226,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
 
         NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.notificationsSettingsUpdated);
 
-        getMessagesController().reloadReactionsNotifySettings();
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) getMessagesController().reloadReactionsNotifySettings();
 
         return super.onFragmentCreate();
     }
