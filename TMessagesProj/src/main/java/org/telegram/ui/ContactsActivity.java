@@ -602,6 +602,10 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
                             Bundle args = new Bundle();
                             presentFragment(new GroupCreateActivity(args), false);
                         } else if (row == 1) {
+                            if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                                BulletinFactory.of(ContactsActivity.this).createErrorBulletin("本地模式暂不支持创建频道").show();
+                                return;
+                            }
                             if (MessagesController.getInstance(currentAccount).isFrozen()) {
                                 AccountFrozenAlert.show(currentAccount);
                                 return;
