@@ -17,8 +17,16 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Toast;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.TextView;
 
+import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.messenger.ContactsController;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.LocaleController;
@@ -41,6 +49,14 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.security.MessageDigest;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * 本地离线模式中央工具类（设计文档 LOCAL-MODE-DESIGN §0 / §2 / §4 / §5）。
@@ -131,6 +147,9 @@ public class LocalMode {
                     MessagesStorage.getInstance(account).putUsersAndChats(users, new ArrayList<>(), true, false);
                 }
             }
+            if (userConfig.isLocalMode()) {
+                getInstance(account).ensureIconSeededAsync();
+            }
             return;
         }
         TLRPC.TL_user self = new TLRPC.TL_user();
@@ -164,6 +183,7 @@ public class LocalMode {
         // phase1：仅在首次种号时铺示例数据（联系人 + 私聊 + 群聊），
         // 让冷启动主界面有内容可看；老用户升级不重复铺、不动已有数据。
         getInstance(account).seedExamples();
+        getInstance(account).ensureIconSeededAsync();
     }
 
     // phase1 种子示例：3 个联系人（小红带会员星标）、2 个有消息的私聊、
@@ -500,6 +520,12 @@ public class LocalMode {
     }
 
     private void putMessageWithAllocatedId(final long dialogId, final TLRPC.Message message) {
+        putMessageWithAllocatedId(dialogId, message, false);
+    }
+
+    // phase3：bannedFail=true 为正常模式封禁模拟发送：先发送中上屏，
+    // 15 秒后置失败落盘（send_state=2），不推 outbox 双勾。
+    private void putMessageWithAllocatedId(final long dialogId, final TLRPC.Message message, final boolean bannedFail) {
         allocateMessageId(dialogId, mid -> {
             message.id = mid;
             // putMessages 七参重载已核实（MessagesStorage.java L13686）：
@@ -508,8 +534,12 @@ public class LocalMode {
             // （MessagesController.java L17075：true, false, false, mask, 0, 0）。
             ArrayList<TLRPC.Message> messages = new ArrayList<>();
             messages.add(message);
+            if (bannedFail) {
+                message.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING;
+                message.unread = true;
+            }
             MessagesStorage.getInstance(currentAccount).putMessages(messages, true, false, false, 0, 0, 0);
-            if (message.out) {
+            if (message.out && !bannedFail) {
                 // 本地发送即送达/已读：正 id + send_state=0 本就是已发送态，
                 // 再把 outbox_max 推到本条，气泡/列表直接双勾，不等服务器已读回执。
                 MessagesController controller = MessagesController.getInstance(currentAccount);
@@ -530,6 +560,17 @@ public class LocalMode {
             arrayList.add(messageObject);
             // 官方共用界面刷新入口（MessagesController.java L22223），不要自己拼通知。
             MessagesController.getInstance(currentAccount).updateInterfaceWithMessages(dialogId, arrayList, 0);
+            if (bannedFail) {
+                final int failedMid = mid;
+                AndroidUtilities.runOnUIThread(() -> {
+                    message.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                    MessagesStorage.getInstance(currentAccount).markMessageAsSendError(message, 0);
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(
+                            NotificationCenter.messageSendError, failedMid);
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(
+                            NotificationCenter.dialogsNeedReload);
+                }, 15000);
+            }
         });
     }
 
@@ -561,11 +602,266 @@ public class LocalMode {
     public void addLocalMessage(long dialogId, long fromUserId, String text, int date, ArrayList<TLRPC.MessageEntity> entities) {
         TLRPC.TL_message message = new TLRPC.TL_message();
         fillMessageHeader(message, dialogId, fromUserId, date);
-        message.message = text;
-        if (entities != null) {
-            message.entities = entities;
+        message.message = text != null ? text : "";
+        message.entities = entities;
+        applyEntities(message, dialogId);
+        putMessageWithAllocatedId(dialogId, message);
+    }
+
+    // phase3：entities 落盘归一化。input 版 mentionName 转服务器回包版；
+    // 文本里的 @username 补 TL_messageEntityMention（服务器原本负责生成）；
+    // 非空置 FLAG_7，否则 serialize 丢弃、重启蓝字消失。
+    private void applyEntities(TLRPC.Message message, long dialogId) {
+        ArrayList<TLRPC.MessageEntity> out = new ArrayList<>();
+        if (message.entities != null) {
+            for (TLRPC.MessageEntity e : message.entities) {
+                if (e instanceof TLRPC.TL_inputMessageEntityMentionName) {
+                    TLRPC.TL_inputMessageEntityMentionName in = (TLRPC.TL_inputMessageEntityMentionName) e;
+                    TLRPC.TL_messageEntityMentionName m = new TLRPC.TL_messageEntityMentionName();
+                    m.offset = in.offset;
+                    m.length = in.length;
+                    m.user_id = in.user_id != null ? in.user_id.user_id : 0;
+                    out.add(m);
+                } else if (e != null) {
+                    out.add(e);
+                }
+            }
+        }
+        String text = message.message != null ? message.message : "";
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != '@' || (i > 0 && !Character.isWhitespace(text.charAt(i - 1)))) {
+                continue;
+            }
+            int j = i + 1;
+            while (j < text.length() && (Character.isLetterOrDigit(text.charAt(j)) || text.charAt(j) == '_')) {
+                j++;
+            }
+            if (j - i < 2) {
+                continue;
+            }
+            String username = text.substring(i + 1, j);
+            if (findUserByUsername(username) == null) {
+                continue;
+            }
+            boolean covered = false;
+            for (TLRPC.MessageEntity e : out) {
+                if (e.offset == i && e.length >= j - i) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                TLRPC.TL_messageEntityMention mention = new TLRPC.TL_messageEntityMention();
+                mention.offset = i;
+                mention.length = j - i;
+                out.add(mention);
+            }
+            i = j - 1;
+        }
+        message.entities = out;
+        if (!out.isEmpty()) {
+            message.flags |= 0x80; // FLAG_7 has entities
+        }
+    }
+
+    private TLRPC.User findUserByUsername(String username) {
+        try {
+            for (TLRPC.User user : MessagesController.getInstance(currentAccount).getUsers().values()) {
+                if (user != null && username.equalsIgnoreCase(user.username)) {
+                    return user;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    // phase3：回复引用落盘（照 SendMessagesHelper 原生范式）。
+    private void applyReply(TLRPC.Message message, SendMessagesHelper.SendMessageParams params) {
+        if (params == null || params.replyToMsg == null) {
+            return;
+        }
+        TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
+        header.flags |= 16; // FLAG_4 reply_to_msg_id
+        header.reply_to_msg_id = params.replyToMsg.getId();
+        if (params.replyQuote != null && params.replyQuote.text != null
+                && params.replyQuote.text.length() > 0) {
+            header.quote = true;
+            header.flags |= 64 | 1024; // quote_text + quote_offset
+            header.quote_text = params.replyQuote.text;
+            header.quote_offset = params.replyQuote.offset;
+            if (params.replyQuote.entities != null && !params.replyQuote.entities.isEmpty()) {
+                header.flags |= 128;
+                header.quote_entities = params.replyQuote.entities;
+            }
+        }
+        message.reply_to = header;
+        message.flags |= 0x8; // FLAG_3 has reply
+    }
+
+    // phase3：媒体发送本地落盘（图片/相册/文件/语音/贴纸统一入口）。
+    // prepare 链已造好 photo/document 与本地缓存文件，这里只组 TL_message。
+    public void sendLocalMediaMessage(SendMessagesHelper.SendMessageParams params) {
+        if (params == null) {
+            return;
+        }
+        long dialogId = params.peer;
+        long fromUserId = getSpeaker(dialogId);
+        int date = params.scheduleDate != 0 ? params.scheduleDate : nowSec();
+        TLRPC.TL_message message = new TLRPC.TL_message();
+        fillMessageHeader(message, dialogId, fromUserId, date);
+        message.message = params.caption != null ? params.caption
+                : (params.message != null ? params.message : "");
+        message.entities = params.entities;
+        if (params.photo != null) {
+            TLRPC.TL_messageMediaPhoto media = new TLRPC.TL_messageMediaPhoto();
+            media.flags |= 3;
+            media.spoiler = params.hasMediaSpoilers;
+            media.photo = params.photo;
+            message.media = media;
+            if (params.path != null && params.path.startsWith("http")) {
+                message.attachPath = params.path;
+            } else if (params.photo.sizes != null && !params.photo.sizes.isEmpty()) {
+                TLRPC.FileLocation location = params.photo.sizes.get(params.photo.sizes.size() - 1).location;
+                if (location != null) {
+                    message.attachPath = FileLoader.getInstance(currentAccount)
+                            .getPathToAttach(location, true).toString();
+                }
+            }
+        } else if (params.document != null) {
+            TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+            media.flags |= 3;
+            media.spoiler = params.hasMediaSpoilers;
+            media.document = params.document;
+            message.media = media;
+            message.attachPath = params.path != null ? params.path : "";
+            if (params.document.id == 0) {
+                params.document.id = nextLocalDocumentId();
+                params.document.access_hash = params.document.id;
+                if (params.document.file_reference == null) {
+                    params.document.file_reference = new byte[0];
+                }
+            }
+        } else if (params.location != null) {
+            message.media = params.location;
+        } else {
+            return;
+        }
+        message.flags |= 0x200; // FLAG_9 has media
+        if (params.params != null && params.params.containsKey("groupId")) {
+            try {
+                message.grouped_id = Long.parseLong(params.params.get("groupId"));
+                if (message.grouped_id != 0) {
+                    message.flags |= 131072; // FLAG_17 grouped
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        applyEntities(message, dialogId);
+        applyReply(message, params);
+        putMessageWithAllocatedId(dialogId, message, isNormalMode());
+    }
+
+    private synchronized long nextLocalDocumentId() {
+        SharedPreferences prefs = getPrefs();
+        long seq = prefs.getLong("local_next_doc_seq", 1);
+        prefs.edit().putLong("local_next_doc_seq", seq + 1).commit();
+        return LOCAL_ID_BASE + 900_000_000L + seq;
+    }
+
+    // phase3：通话记录落盘（不做真实通话）。私聊 PhoneCall、群 GroupCall。
+    public void addLocalCallRecord(long dialogId, boolean video, int durationSec) {
+        TLRPC.TL_messageService message = new TLRPC.TL_messageService();
+        fillMessageHeader(message, dialogId, getSpeaker(dialogId), nowSec());
+        if (dialogId < 0) {
+            TLRPC.TL_messageActionGroupCall action = new TLRPC.TL_messageActionGroupCall();
+            TLRPC.TL_inputGroupCall call = new TLRPC.TL_inputGroupCall();
+            call.id = nextLocalDocumentId();
+            call.access_hash = call.id;
+            action.call = call;
+            action.flags |= 1; // FLAG_0 duration
+            action.duration = Math.max(0, durationSec);
+            message.action = action;
+        } else {
+            TLRPC.TL_messageActionPhoneCall action = new TLRPC.TL_messageActionPhoneCall();
+            action.call_id = nextLocalDocumentId();
+            action.video = video;
+            action.flags |= 1 | 2; // reason + duration
+            action.reason = new TLRPC.TL_phoneCallDiscardReasonHangup();
+            action.duration = Math.max(0, durationSec);
+            message.action = action;
         }
         putMessageWithAllocatedId(dialogId, message);
+    }
+
+    /** 通话选时长：预设档 + 自定义秒数，确认即落记录。 */
+    public void showCallDurationDialog(BaseFragment fragment, long dialogId, boolean video) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        final int[] presets = dialogId < 0
+                ? new int[]{30, 90, 300, 600}
+                : new int[]{15, 30, 60, 300, 600};
+        String[] labels = new String[presets.length + 1];
+        for (int i = 0; i < presets.length; i++) {
+            labels[i] = presets[i] < 60 ? presets[i] + " 秒"
+                    : (presets[i] / 60) + " 分钟" + (presets[i] % 60 != 0 ? (presets[i] % 60) + " 秒" : "");
+        }
+        labels[presets.length] = "自定义秒数…";
+        String title = dialogId < 0 ? "语音聊天时长" : (video ? "视频通话时长" : "语音通话时长");
+        new AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setItems(labels, (d, which) -> {
+                    if (which < presets.length) {
+                        addLocalCallRecord(dialogId, video, presets[which]);
+                    } else {
+                        EditText edit = new EditText(activity);
+                        edit.setInputType(InputType.TYPE_CLASS_NUMBER);
+                        edit.setHint("秒数");
+                        new AlertDialog.Builder(activity)
+                                .setTitle(title)
+                                .setView(edit)
+                                .setPositiveButton("确定", (d2, w2) -> {
+                                    int sec = 0;
+                                    try {
+                                        sec = Integer.parseInt(edit.getText().toString().trim());
+                                    } catch (Exception ignored) {
+                                    }
+                                    addLocalCallRecord(dialogId, video, sec);
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // phase3：群在线人数（调试可改）。落 chat_settings_v2 online 列 +
+    // 内存 chatInfo，顶栏本地分支优先读 online_count（ChatAvatarContainer）。
+    public boolean setChatOnlineCount(long chatId, int count) {
+        try {
+            int value = Math.max(0, count);
+            MessagesStorage.getInstance(currentAccount).updateChatOnlineCount(chatId, value);
+            TLRPC.ChatFull info = MessagesController.getInstance(currentAccount).getChatFull(chatId);
+            if (info != null) {
+                info.online_count = value;
+                if (info.participants != null && info.participants_count == 0) {
+                    info.participants_count = info.participants.participants.size();
+                }
+            }
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.chatOnlineCountDidLoad, chatId, value);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public int getChatOnlineCount(long chatId) {
+        TLRPC.ChatFull info = MessagesController.getInstance(currentAccount).getChatFull(chatId);
+        return info != null ? info.online_count : 0;
     }
 
     // 建群占位服务消息（§4.5）：与真实 TG 的「群组已创建」提示同形态。
@@ -614,7 +910,14 @@ public class LocalMode {
         long dialogId = params.peer;
         long fromUserId = getSpeaker(dialogId);
         int date = params.scheduleDate != 0 ? params.scheduleDate : nowSec();
-        addLocalMessage(dialogId, fromUserId, params.message, date, params.entities);
+        TLRPC.TL_message message = new TLRPC.TL_message();
+        fillMessageHeader(message, dialogId, fromUserId, date);
+        message.message = params.message != null ? params.message : "";
+        message.entities = params.entities;
+        applyEntities(message, dialogId);
+        applyReply(message, params);
+        // phase3：正常模式封禁模拟，发送中 15 秒后失败；调试照常双勾。
+        putMessageWithAllocatedId(dialogId, message, isNormalMode());
     }
 
     // ------------------------------------------------------------------
@@ -1164,6 +1467,11 @@ public class LocalMode {
     /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、头像。 */
     public void showEditUserDialog(BaseFragment fragment, long userId, Runnable onDone) {
         Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        // phase3：正常模式改自己资料弹封禁框（本地编辑表单统一收口）。
+        if (userId == selfId() && isNormalMode()) {
+            showBannedDialog(activity);
+            return;
+        }
         if (activity == null) {
             return;
         }
@@ -1189,6 +1497,9 @@ public class LocalMode {
         Button avatarButton = new Button(activity);
         avatarButton.setText("更换头像");
         layout.addView(avatarButton);
+        Button iconButton = new Button(activity);
+        iconButton.setText("状态图标");
+        layout.addView(iconButton);
         ScrollView scrollView = new ScrollView(activity);
         scrollView.addView(layout);
         AlertDialog dialog = new AlertDialog.Builder(activity)
@@ -1219,10 +1530,20 @@ public class LocalMode {
             dialog.dismiss();
             startAvatarPick(fragment, 0, userId, null, onDone);
         });
+        iconButton.setOnClickListener(v -> {
+            updateUserProfile(userId,
+                    firstNameEdit.getText().toString(),
+                    lastNameEdit.getText().toString(),
+                    usernameEdit.getText().toString(),
+                    phoneEdit.getText().toString(),
+                    premiumCheck.isChecked());
+            dialog.dismiss();
+            showEmojiStatusPicker(fragment, userId, onDone);
+        });
         dialog.show();
     }
 
-    /** 改群资料：群名、头像。 */
+    /** 改群资料：群名、头像、在线人数。 */
     public void showEditChatDialog(BaseFragment fragment, long chatId, Runnable onDone) {
         Activity activity = fragment != null ? fragment.getParentActivity() : null;
         if (activity == null) {
@@ -1237,6 +1558,10 @@ public class LocalMode {
         int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
         layout.setPadding(pad, pad / 2, pad, 0);
         EditText titleEdit = addEditField(activity, layout, "群名称", chat.title, 0);
+        int currentOnline = getChatOnlineCount(chatId);
+        EditText onlineEdit = addEditField(activity, layout, "在线人数（0=按成员实际在线）",
+                currentOnline > 0 ? String.valueOf(currentOnline) : "",
+                InputType.TYPE_CLASS_NUMBER);
         Button avatarButton = new Button(activity);
         avatarButton.setText("更换群头像");
         layout.addView(avatarButton);
@@ -1245,6 +1570,11 @@ public class LocalMode {
                 .setView(layout)
                 .setPositiveButton("保存", (d, which) -> {
                     boolean ok = updateChatProfile(chatId, titleEdit.getText().toString());
+                    try {
+                        String value = onlineEdit.getText().toString().trim();
+                        setChatOnlineCount(chatId, value.length() > 0 ? Integer.parseInt(value) : 0);
+                    } catch (Exception ignored) {
+                    }
                     Toast.makeText(activity, ok ? "群资料已更新" : "保存失败", Toast.LENGTH_SHORT).show();
                     if (onDone != null) {
                         onDone.run();
@@ -1306,6 +1636,832 @@ public class LocalMode {
                 }
             }, calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.MINUTE), true).show();
         }, calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH), calendar.get(Calendar.DAY_OF_MONTH)).show();
+    }
+
+    // ==================================================================
+    // phase3 A：正常模式封禁模拟（调试关＝正常模式）
+    // ==================================================================
+    public boolean isNormalMode() {
+        return isLocalMode(currentAccount) && !isDebugEnabled();
+    }
+
+    public static boolean isNormalMode(int account) {
+        return isLocalMode(account) && !isDebugEnabled(account);
+    }
+
+    public void showBannedDialog(BaseFragment fragment) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        showBannedDialog(activity);
+    }
+
+    public void showBannedDialog(Activity activity) {
+        if (activity == null || activity.isFinishing()) {
+            return;
+        }
+        new AlertDialog.Builder(activity)
+                .setMessage("该账户由于违反规定，已被永久封禁。")
+                .setPositiveButton("确定", null)
+                .show();
+    }
+
+    // ==================================================================
+    // phase3 B4：状态图标（导入/菜单化点选/设置渲染）
+    // 注册表 filesDir/localmode-icons/registry.json；源文件同目录永久存，
+    // 缓存文件预置 FileLoader.getPathToAttach(document)；document 喂
+    // AnimatedEmojiDrawable fetcher，三处渲染走原生 emoji_status。
+    // ==================================================================
+    public static final int REQUEST_LOCAL_ICON_ZIP = 9908;
+    public static final int REQUEST_LOCAL_ICON_SINGLE = 9909;
+    public static final int REQUEST_LOCAL_ICON_TREE = 9910;
+    private static final String KEY_ICON_SEEDED = "local_icon_seeded_v1";
+    private static long pendingIconTargetUserId;
+    private static Runnable pendingIconDone;
+    private JSONObject iconRegistryCache;
+
+    private File iconDir() {
+        File dir = new File(ApplicationLoader.applicationContext.getFilesDir(), "localmode-icons");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private synchronized JSONObject loadIconRegistry() {
+        if (iconRegistryCache != null) {
+            return iconRegistryCache;
+        }
+        try {
+            File file = new File(iconDir(), "registry.json");
+            if (file.exists()) {
+                iconRegistryCache = new JSONObject(new String(readAllBytes(file), "UTF-8"));
+            }
+        } catch (Exception ignored) {
+        }
+        if (iconRegistryCache == null) {
+            iconRegistryCache = new JSONObject();
+        }
+        try {
+            if (!iconRegistryCache.has("packs")) {
+                iconRegistryCache.put("packs", new JSONArray());
+            }
+            if (!iconRegistryCache.has("docs")) {
+                iconRegistryCache.put("docs", new JSONObject());
+            }
+        } catch (Exception ignored) {
+        }
+        return iconRegistryCache;
+    }
+
+    private synchronized void saveIconRegistry() {
+        try {
+            File file = new File(iconDir(), "registry.json");
+            FileOutputStream out = new FileOutputStream(file);
+            out.write(loadIconRegistry().toString().getBytes("UTF-8"));
+            out.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static byte[] readAllBytes(File file) throws Exception {
+        InputStream in = new java.io.FileInputStream(file);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+        in.close();
+        return out.toByteArray();
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private static String sha256Hex(byte[] bytes) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) {
+                sb.append(String.format(Locale.US, "%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String iconExt(String name) {
+        String lower = name != null ? name.toLowerCase(Locale.US) : "";
+        if (lower.endsWith(".tgs")) return "tgs";
+        if (lower.endsWith(".webm")) return "webm";
+        if (lower.endsWith(".webp")) return "webp";
+        if (lower.endsWith(".png")) return "png";
+        return null;
+    }
+
+    private static String iconMime(String ext) {
+        if ("tgs".equals(ext)) return "application/x-tgsticker";
+        if ("webm".equals(ext)) return "video/webm";
+        if ("webp".equals(ext)) return "image/webp";
+        return "image/png";
+    }
+
+    private static boolean validIconBytes(String ext, byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > 2 * 1024 * 1024) {
+            return false;
+        }
+        if ("tgs".equals(ext)) {
+            return bytes.length > 2 && (bytes[0] & 0xff) == 0x1f && (bytes[1] & 0xff) == 0x8b;
+        }
+        if ("webm".equals(ext)) {
+            return bytes.length > 4 && (bytes[0] & 0xff) == 0x1a && (bytes[1] & 0xff) == 0x45
+                    && (bytes[2] & 0xff) == 0xdf && (bytes[3] & 0xff) == 0xa3;
+        }
+        return true;
+    }
+
+    private JSONObject findIconPack(String name) {
+        try {
+            JSONArray packs = loadIconRegistry().getJSONArray("packs");
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.getJSONObject(i);
+                if (name.equals(pack.optString("name"))) {
+                    return pack;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private JSONObject ensureIconPack(String name, String title, String kind, boolean official) {
+        JSONObject pack = findIconPack(name);
+        if (pack != null) {
+            return pack;
+        }
+        pack = new JSONObject();
+        try {
+            pack.put("name", name);
+            pack.put("title", title != null ? title : name);
+            pack.put("kind", kind != null ? kind : "emoji");
+            pack.put("official", official);
+            pack.put("docIds", new JSONArray());
+            loadIconRegistry().getJSONArray("packs").put(pack);
+        } catch (Exception ignored) {
+        }
+        return pack;
+    }
+
+    private HashSet<String> packShaSnapshot(JSONObject pack) {
+        HashSet<String> set = new HashSet<>();
+        try {
+            JSONObject docs = loadIconRegistry().getJSONObject("docs");
+            JSONArray ids = pack.getJSONArray("docIds");
+            for (int i = 0; i < ids.length(); i++) {
+                JSONObject doc = docs.optJSONObject(String.valueOf(ids.getLong(i)));
+                if (doc != null) {
+                    set.add(doc.optString("sha256"));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return set;
+    }
+
+    // 注册一个图标文件；同包 hash 已存在（快照语义）跳过返回 0。
+    private long registerIconFile(JSONObject pack, String fileName, byte[] bytes,
+                                  String alt, int width, int height, HashSet<String> shaSnapshot) {
+        try {
+            String ext = iconExt(fileName);
+            if (ext == null || !validIconBytes(ext, bytes)) {
+                return 0;
+            }
+            String sha = sha256Hex(bytes);
+            if (shaSnapshot != null && shaSnapshot.contains(sha)) {
+                return 0;
+            }
+            long docId = nextLocalDocumentId();
+            File source = new File(iconDir(), docId + "." + ext);
+            FileOutputStream out = new FileOutputStream(source);
+            out.write(bytes);
+            out.close();
+            JSONObject doc = new JSONObject();
+            doc.put("mime", iconMime(ext));
+            doc.put("ext", ext);
+            doc.put("size", bytes.length);
+            doc.put("w", width > 0 ? width : ("emoji".equals(pack.optString("kind")) ? 100 : 512));
+            doc.put("h", height > 0 ? height : ("emoji".equals(pack.optString("kind")) ? 100 : 512));
+            doc.put("alt", alt != null ? alt : "");
+            doc.put("kind", pack.optString("kind"));
+            doc.put("setName", pack.optString("name"));
+            doc.put("sha256", sha);
+            loadIconRegistry().getJSONObject("docs").put(String.valueOf(docId), doc);
+            pack.getJSONArray("docIds").put(docId);
+            restoreIconCacheFile(docId, doc);
+            return docId;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private TLRPC.TL_document buildIconDocument(long docId, JSONObject doc) {
+        TLRPC.TL_document document = new TLRPC.TL_document();
+        document.id = docId;
+        document.access_hash = docId;
+        document.file_reference = new byte[0];
+        document.date = nowSec();
+        document.dc_id = 2;
+        document.size = doc.optLong("size");
+        document.mime_type = doc.optString("mime", "application/x-tgsticker");
+        TLRPC.TL_documentAttributeImageSize size = new TLRPC.TL_documentAttributeImageSize();
+        size.w = doc.optInt("w", 100);
+        size.h = doc.optInt("h", 100);
+        document.attributes.add(size);
+        TLRPC.TL_documentAttributeCustomEmoji custom = new TLRPC.TL_documentAttributeCustomEmoji();
+        custom.alt = doc.optString("alt", "");
+        custom.stickerset = new TLRPC.TL_inputStickerSetEmpty();
+        custom.free = true;
+        document.attributes.add(custom);
+        TLRPC.TL_documentAttributeSticker sticker = new TLRPC.TL_documentAttributeSticker();
+        sticker.alt = doc.optString("alt", "");
+        sticker.stickerset = new TLRPC.TL_inputStickerSetEmpty();
+        document.attributes.add(sticker);
+        if ("tgs".equals(doc.optString("ext"))) {
+            TLRPC.TL_documentAttributeFilename filename = new TLRPC.TL_documentAttributeFilename();
+            filename.file_name = "AnimatedSticker.tgs";
+            document.attributes.add(filename);
+        }
+        return document;
+    }
+
+    private void restoreIconCacheFile(long docId, JSONObject doc) {
+        try {
+            File source = new File(iconDir(), docId + "." + doc.optString("ext", "tgs"));
+            if (!source.exists()) {
+                return;
+            }
+            File cache = FileLoader.getInstance(currentAccount)
+                    .getPathToAttach(buildIconDocument(docId, doc), null, false, true);
+            if (cache == null || (cache.exists() && cache.length() == source.length())) {
+                return;
+            }
+            if (cache.getParentFile() != null) {
+                cache.getParentFile().mkdirs();
+            }
+            FileOutputStream out = new FileOutputStream(cache);
+            out.write(readAllBytes(source));
+            out.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    // 启动/导入后全量重喂 fetcher + 补缓存文件（幂等）。
+    public void refreshIconDocuments() {
+        try {
+            JSONObject docs = loadIconRegistry().getJSONObject("docs");
+            ArrayList<TLRPC.Document> documents = new ArrayList<>();
+            Iterator<String> keys = docs.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                long docId = Long.parseLong(key);
+                JSONObject doc = docs.getJSONObject(key);
+                restoreIconCacheFile(docId, doc);
+                documents.add(buildIconDocument(docId, doc));
+            }
+            if (!documents.isEmpty()) {
+                AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).processDocuments(documents);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void ensureIconSeededAsync() {
+        new Thread(() -> {
+            try {
+                if (!getPrefs().getBoolean(KEY_ICON_SEEDED, false)) {
+                    HashMap<String, byte[]> seedFiles = loadIconSeedZip();
+                    seedIconPackFromAssets("AnimatedEmoji", seedFiles);
+                    seedIconPackFromAssets("HotCherry", seedFiles);
+                    saveIconRegistry();
+                    getPrefs().edit().putBoolean(KEY_ICON_SEEDED, true).commit();
+                }
+                refreshIconDocuments();
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    // 官方种子单 zip asset（assets/localmode-icons.zip，内含
+    // AnimatedEmoji/、HotCherry/ 两目录）：一次读入内存按条目名索引，
+    // 两包播种共用、播完即释放；zip 缺失/损坏返回已读到的部分（可为空），
+    // 静默跳过不影响进主界面（原降级语义），导入路仍可用。
+    private HashMap<String, byte[]> loadIconSeedZip() {
+        HashMap<String, byte[]> files = new HashMap<>();
+        try {
+            Context context = ApplicationLoader.applicationContext;
+            InputStream in = context.getAssets().open("localmode-icons.zip");
+            ZipInputStream zip = new ZipInputStream(in);
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null && files.size() < 600) {
+                String name = entry.getName();
+                String base = name.substring(name.lastIndexOf('/') + 1);
+                if (entry.isDirectory() || base.length() == 0 || base.startsWith("._")
+                        || name.contains("__MACOSX") || name.contains("..")
+                        || !(name.startsWith("AnimatedEmoji/")
+                        || name.startsWith("HotCherry/"))) {
+                    continue;
+                }
+                if ("manifest.json".equals(base) || iconExt(base) != null) {
+                    files.put(name, readAllBytes(zip));
+                }
+            }
+            zip.close();
+            in.close();
+        } catch (Exception ignored) {
+            // assets 种子缺失不许影响进主界面；导入路仍可用。
+        }
+        return files;
+    }
+
+    private void seedIconPackFromAssets(String packName, HashMap<String, byte[]> seedFiles) {
+        try {
+            byte[] manifestBytes = seedFiles.get(packName + "/manifest.json");
+            if (manifestBytes == null) {
+                return;
+            }
+            JSONObject manifest = new JSONObject(new String(manifestBytes, "UTF-8"));
+            String kind = "custom_emoji".equals(manifest.optString("sticker_type")) ? "emoji" : "stickers";
+            JSONObject pack = ensureIconPack(packName, manifest.optString("title", packName), kind, true);
+            HashSet<String> snapshot = packShaSnapshot(pack);
+            JSONArray stickers = manifest.optJSONArray("stickers");
+            if (stickers == null) {
+                return;
+            }
+            for (int i = 0; i < stickers.length() && i < 500; i++) {
+                JSONObject item = stickers.getJSONObject(i);
+                String file = item.optString("file");
+                if (file.length() == 0 || file.contains("/")) {
+                    continue;
+                }
+                byte[] bytes = seedFiles.get(packName + "/" + file);
+                if (bytes == null) {
+                    continue;
+                }
+                registerIconFile(pack, file, bytes, item.optString("emoji", ""),
+                        item.optInt("width", 0), item.optInt("height", 0), snapshot);
+            }
+        } catch (Exception ignored) {
+            // assets 种子缺失不许影响进主界面；导入路仍可用。
+        }
+    }
+
+    public boolean setUserEmojiStatus(long userId, long docId) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.User user = controller.getUser(userId);
+            if (user == null && userId == selfId()) {
+                user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            }
+            if (user == null) {
+                return false;
+            }
+            if (docId != 0) {
+                TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
+                status.document_id = docId;
+                user.emoji_status = status;
+                user.premium = true; // 列表行原生 premium 门，官方语义
+            } else {
+                user.emoji_status = null;
+            }
+            if (user.access_hash == 0) {
+                user.access_hash = user.id;
+            }
+            fixUserFlags(user);
+            controller.putUser(user, false);
+            ArrayList<TLRPC.User> users = new ArrayList<>();
+            users.add(user);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
+            if (userId == selfId()) {
+                UserConfig.getInstance(currentAccount).saveConfig(false);
+            }
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.userEmojiStatusUpdated, user);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_EMOJI_STATUS);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void deleteIconPack(JSONObject pack) {
+        try {
+            if (pack.optBoolean("official")) {
+                return;
+            }
+            HashSet<Long> deleted = new HashSet<>();
+            JSONArray ids = pack.getJSONArray("docIds");
+            JSONObject docs = loadIconRegistry().getJSONObject("docs");
+            for (int i = 0; i < ids.length(); i++) {
+                long docId = ids.getLong(i);
+                deleted.add(docId);
+                JSONObject doc = docs.optJSONObject(String.valueOf(docId));
+                if (doc != null) {
+                    new File(iconDir(), docId + "." + doc.optString("ext", "tgs")).delete();
+                    File cache = FileLoader.getInstance(currentAccount)
+                            .getPathToAttach(buildIconDocument(docId, doc), null, false, true);
+                    if (cache != null) {
+                        cache.delete();
+                    }
+                    docs.remove(String.valueOf(docId));
+                }
+            }
+            JSONArray packs = loadIconRegistry().getJSONArray("packs");
+            for (int i = packs.length() - 1; i >= 0; i--) {
+                if (pack.optString("name").equals(packs.getJSONObject(i).optString("name"))) {
+                    packs.remove(i);
+                }
+            }
+            saveIconRegistry();
+            for (TLRPC.User user : MessagesController.getInstance(currentAccount).getUsers().values()) {
+                if (user != null && user.emoji_status != null
+                        && deleted.contains(user.emoji_status.document_id)) {
+                    setUserEmojiStatus(user.id, 0);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    // 导入入口（仅调试模式可达：选择器内三钮）。type: 0=zip 1=单文件 2=文件夹
+    public void startIconImport(BaseFragment fragment, int type, long targetUserId, Runnable onDone) {
+        if (fragment == null) {
+            return;
+        }
+        pendingIconTargetUserId = targetUserId;
+        pendingIconDone = onDone;
+        Intent intent;
+        int requestCode;
+        if (type == 2) {
+            intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            requestCode = REQUEST_LOCAL_ICON_TREE;
+        } else {
+            intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(type == 0 ? "application/zip" : "*/*");
+            requestCode = type == 0 ? REQUEST_LOCAL_ICON_ZIP : REQUEST_LOCAL_ICON_SINGLE;
+        }
+        fragment.startActivityForResult(intent, requestCode);
+    }
+
+    public boolean handleIconActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQUEST_LOCAL_ICON_ZIP && requestCode != REQUEST_LOCAL_ICON_SINGLE
+                && requestCode != REQUEST_LOCAL_ICON_TREE) {
+            return false;
+        }
+        Runnable onDone = pendingIconDone;
+        pendingIconDone = null;
+        if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            Context context = ApplicationLoader.applicationContext;
+            new Thread(() -> {
+                String result;
+                try {
+                    if (requestCode == REQUEST_LOCAL_ICON_ZIP) {
+                        result = importIconZip(uri);
+                    } else if (requestCode == REQUEST_LOCAL_ICON_TREE) {
+                        result = importIconTree(uri);
+                    } else {
+                        result = importIconSingle(uri);
+                    }
+                } catch (Exception e) {
+                    result = "导入失败";
+                }
+                saveIconRegistry();
+                refreshIconDocuments();
+                String message = result;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (context != null) {
+                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
+                    }
+                    if (onDone != null) {
+                        onDone.run();
+                    }
+                });
+            }).start();
+        } else if (onDone != null) {
+            onDone.run();
+        }
+        return true;
+    }
+
+    private String importIconSingle(Uri uri) throws Exception {
+        Context context = ApplicationLoader.applicationContext;
+        String name = queryDisplayName(uri);
+        if (name == null || iconExt(name) == null) {
+            return "只支持 .tgs/.webm/.webp/.png 单文件";
+        }
+        InputStream in = context.getContentResolver().openInputStream(uri);
+        byte[] bytes = readAllBytes(in);
+        in.close();
+        JSONObject pack = ensureIconPack("LocalSingleFiles", "单个文件", "emoji", false);
+        long docId = registerIconFile(pack, name, bytes, "", 100, 100, packShaSnapshot(pack));
+        return docId != 0 ? "已导入单个文件" : "文件无效或已存在";
+    }
+
+    private String queryDisplayName(Uri uri) {
+        try {
+            android.database.Cursor cursor = ApplicationLoader.applicationContext
+                    .getContentResolver().query(uri, null, null, null, null);
+            if (cursor != null) {
+                String name = null;
+                if (cursor.moveToFirst()) {
+                    int index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (index >= 0) {
+                        name = cursor.getString(index);
+                    }
+                }
+                cursor.close();
+                return name;
+            }
+        } catch (Exception ignored) {
+        }
+        return uri.getLastPathSegment();
+    }
+
+    // zip/文件夹共用：manifest.json + 图标文件 map（裸文件名防 zip-slip）。
+    private String importIconPackFiles(HashMap<String, byte[]> files) throws Exception {
+        byte[] manifestBytes = files.get("manifest.json");
+        if (manifestBytes == null) {
+            return "包内缺少 manifest.json";
+        }
+        JSONObject manifest = new JSONObject(new String(manifestBytes, "UTF-8"));
+        String setName = manifest.optString("set_name", "ImportedPack");
+        String kind = "custom_emoji".equals(manifest.optString("sticker_type")) ? "emoji" : "stickers";
+        JSONObject existing = findIconPack(setName);
+        if (existing != null && existing.optBoolean("official")) {
+            setName = setName + "_imported";
+            existing = findIconPack(setName);
+        }
+        JSONObject pack = ensureIconPack(setName, manifest.optString("title", setName), kind, false);
+        HashSet<String> snapshot = packShaSnapshot(pack);
+        JSONArray stickers = manifest.optJSONArray("stickers");
+        int added = 0;
+        if (stickers != null) {
+            for (int i = 0; i < stickers.length() && i < 500; i++) {
+                JSONObject item = stickers.getJSONObject(i);
+                String file = item.optString("file");
+                byte[] bytes = files.get(file);
+                if (bytes != null && registerIconFile(pack, file, bytes,
+                        item.optString("emoji", ""), item.optInt("width", 0),
+                        item.optInt("height", 0), snapshot) != 0) {
+                    added++;
+                }
+            }
+        }
+        return "已导入 " + added + " 个图标（同名包只补没有的）";
+    }
+
+    private String importIconZip(Uri uri) throws Exception {
+        Context context = ApplicationLoader.applicationContext;
+        HashMap<String, byte[]> files = new HashMap<>();
+        InputStream in = context.getContentResolver().openInputStream(uri);
+        ZipInputStream zip = new ZipInputStream(in);
+        ZipEntry entry;
+        while ((entry = zip.getNextEntry()) != null && files.size() < 600) {
+            String name = entry.getName();
+            String base = name.substring(name.lastIndexOf('/') + 1);
+            if (entry.isDirectory() || base.length() == 0 || base.startsWith("._")
+                    || name.contains("__MACOSX")) {
+                continue;
+            }
+            if ("manifest.json".equals(base) || iconExt(base) != null) {
+                files.put(base, readAllBytes(zip));
+            }
+        }
+        zip.close();
+        in.close();
+        return importIconPackFiles(files);
+    }
+
+    private String importIconTree(Uri treeUri) throws Exception {
+        Context context = ApplicationLoader.applicationContext;
+        HashMap<String, byte[]> files = new HashMap<>();
+        String rootId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
+        collectTreeFiles(context, treeUri, rootId, files, 0);
+        return importIconPackFiles(files);
+    }
+
+    private void collectTreeFiles(Context context, Uri treeUri, String documentId,
+                                  HashMap<String, byte[]> files, int depth) {
+        if (depth > 3 || files.size() >= 600) {
+            return;
+        }
+        Uri childrenUri = android.provider.DocumentsContract
+                .buildChildDocumentsUriUsingTree(treeUri, documentId);
+        android.database.Cursor cursor = null;
+        try {
+            cursor = context.getContentResolver().query(childrenUri, new String[]{
+                    android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null);
+            if (cursor == null) {
+                return;
+            }
+            while (cursor.moveToNext()) {
+                String childId = cursor.getString(0);
+                String name = cursor.getString(1);
+                String mime = cursor.getString(2);
+                if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    collectTreeFiles(context, treeUri, childId, files, depth + 1);
+                } else if ("manifest.json".equals(name) || iconExt(name) != null) {
+                    Uri docUri = android.provider.DocumentsContract
+                            .buildDocumentUriUsingTree(treeUri, childId);
+                    InputStream in = context.getContentResolver().openInputStream(docUri);
+                    files.put(name, readAllBytes(in));
+                    in.close();
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+    }
+
+    /** 状态图标选择器：顶部菜单（官方图标/每包/单个文件）+ 6 列网格，首格无图标。 */
+    public void showEmojiStatusPicker(BaseFragment fragment, long targetUserId, Runnable onDone) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        refreshIconDocuments();
+        float density = activity.getResources().getDisplayMetrics().density;
+        int pad = (int) (16 * density);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad / 2, pad, 0);
+        LinearLayout menuRow = new LinearLayout(activity);
+        menuRow.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView menuScroll = new HorizontalScrollView(activity);
+        menuScroll.addView(menuRow);
+        root.addView(menuScroll);
+        GridLayout grid = new GridLayout(activity);
+        grid.setColumnCount(6);
+        ScrollView gridScroll = new ScrollView(activity);
+        gridScroll.addView(grid);
+        root.addView(gridScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) (360 * density)));
+        LinearLayout importRow = new LinearLayout(activity);
+        importRow.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(importRow);
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle("状态图标")
+                .setView(root)
+                .setNegativeButton("取消", null)
+                .create();
+        // 菜单模型：官方图标合并 official 包，其余每包一菜单。
+        ArrayList<String> menuTitles = new ArrayList<>();
+        ArrayList<ArrayList<Long>> menuDocs = new ArrayList<>();
+        ArrayList<JSONObject> menuPacks = new ArrayList<>();
+        try {
+            JSONArray packs = loadIconRegistry().getJSONArray("packs");
+            ArrayList<Long> officialDocs = new ArrayList<>();
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.getJSONObject(i);
+                JSONArray ids = pack.getJSONArray("docIds");
+                ArrayList<Long> docs = new ArrayList<>();
+                for (int j = 0; j < ids.length(); j++) {
+                    docs.add(ids.getLong(j));
+                }
+                if (pack.optBoolean("official")) {
+                    officialDocs.addAll(docs);
+                } else {
+                    menuTitles.add(pack.optString("title", pack.optString("name")) + " (" + docs.size() + ")");
+                    menuDocs.add(docs);
+                    menuPacks.add(pack);
+                }
+            }
+            menuTitles.add(0, "官方图标 (" + officialDocs.size() + ")");
+            menuDocs.add(0, officialDocs);
+            menuPacks.add(0, null);
+        } catch (Exception ignored) {
+        }
+        TLRPC.User target = MessagesController.getInstance(currentAccount).getUser(targetUserId);
+        long currentDocId = target != null && target.emoji_status != null
+                ? target.emoji_status.document_id : 0;
+        Runnable[] showMenu = new Runnable[1];
+        final int[] selectedMenu = {0};
+        showMenu[0] = () -> {
+            grid.removeAllViews();
+            int cell = (int) (48 * density);
+            TextView none = new TextView(activity);
+            none.setText("无");
+            none.setGravity(Gravity.CENTER);
+            none.setLayoutParams(new GridLayout.LayoutParams(
+                    GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED)));
+            none.getLayoutParams().width = cell;
+            none.getLayoutParams().height = cell;
+            none.setOnClickListener(v -> {
+                setUserEmojiStatus(targetUserId, 0);
+                dialog.dismiss();
+                if (onDone != null) onDone.run();
+            });
+            grid.addView(none);
+            for (long docId : menuDocs.get(selectedMenu[0])) {
+                View cellView = makeIconCell(activity, docId, cell, docId == currentDocId);
+                cellView.setOnClickListener(v -> {
+                    setUserEmojiStatus(targetUserId, docId);
+                    dialog.dismiss();
+                    if (onDone != null) onDone.run();
+                });
+                grid.addView(cellView);
+            }
+        };
+        for (int i = 0; i < menuTitles.size(); i++) {
+            final int index = i;
+            Button button = new Button(activity);
+            button.setText(menuTitles.get(i));
+            button.setOnClickListener(v -> {
+                selectedMenu[0] = index;
+                showMenu[0].run();
+            });
+            JSONObject pack = menuPacks.get(i);
+            if (pack != null) {
+                button.setOnLongClickListener(v -> {
+                    new AlertDialog.Builder(activity)
+                            .setTitle("删除图标包")
+                            .setMessage("该包全部图标将被删除，正在使用这些图标的人会同时失去图标。")
+                            .setPositiveButton("删除", (d, w) -> {
+                                deleteIconPack(pack);
+                                dialog.dismiss();
+                                showEmojiStatusPicker(fragment, targetUserId, onDone);
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                    return true;
+                });
+            }
+            menuRow.addView(button);
+        }
+        String[] importLabels = {"导入压缩包", "导入文件夹", "导入单文件"};
+        int[] importTypes = {0, 2, 1};
+        for (int i = 0; i < importLabels.length; i++) {
+            final int type = importTypes[i];
+            Button button = new Button(activity);
+            button.setText(importLabels[i]);
+            button.setOnClickListener(v -> {
+                dialog.dismiss();
+                startIconImport(fragment, type, targetUserId,
+                        () -> showEmojiStatusPicker(fragment, targetUserId, onDone));
+            });
+            importRow.addView(button);
+        }
+        showMenu[0].run();
+        dialog.show();
+    }
+
+    private View makeIconCell(Activity activity, long docId, int size, boolean selected) {
+        final AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable drawable =
+                new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(null, size,
+                        AnimatedEmojiDrawable.CACHE_TYPE_EMOJI_STATUS);
+        drawable.set(docId, false);
+        View view = new View(activity) {
+            @Override
+            protected void onDraw(android.graphics.Canvas canvas) {
+                super.onDraw(canvas);
+                drawable.setBounds(0, 0, getWidth(), getHeight());
+                drawable.draw(canvas);
+            }
+        };
+        view.setLayoutParams(new GridLayout.LayoutParams(
+                GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED)));
+        view.getLayoutParams().width = size;
+        view.getLayoutParams().height = size;
+        if (selected) {
+            view.setBackgroundColor(0x332196F3);
+        }
+        view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                drawable.attach();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                drawable.detach();
+            }
+        });
+        return view;
     }
 
     // ------------------------------------------------------------------
