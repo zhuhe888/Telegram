@@ -1,23 +1,44 @@
 package org.telegram.messenger.local;
 
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.app.TimePickerDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.text.InputType;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Toast;
 
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ContactsController;
+import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
+import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.UserObject;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.ui.ActionBar.BaseFragment;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
 import java.util.HashMap;
 
 /**
@@ -81,7 +102,7 @@ public class LocalMode {
     }
 
     // UserConfig.getClientUserId() 已核实存在（UserConfig.java L244，public long）。
-    private long selfId() {
+    public long selfId() {
         return UserConfig.getInstance(currentAccount).getClientUserId();
     }
 
@@ -94,6 +115,21 @@ public class LocalMode {
         if (userConfig.isClientActivated()) {
             // 已种过（重启读回）或用户已在该位真登录：直接返回。
             // 区分靠 local_mode 标记：已激活但无标记 = 真账号，绝不动。
+            // phase2：老数据 self 的 access_hash 为 0 时头像渲染会被
+            // ImageLocation.getForUser 判空（access_hash==0 直接 return null），
+            // 本地账号补一个非零值（=自身 id），请求层有总闸不外发，无副作用。
+            if (userConfig.isLocalMode()) {
+                TLRPC.User self = userConfig.getCurrentUser();
+                if (self != null && self.access_hash == 0) {
+                    self.access_hash = self.id;
+                    fixUserFlags(self);
+                    userConfig.saveConfig(false);
+                    MessagesController.getInstance(account).putUser(self, false);
+                    ArrayList<TLRPC.User> users = new ArrayList<>();
+                    users.add(self);
+                    MessagesStorage.getInstance(account).putUsersAndChats(users, new ArrayList<>(), true, false);
+                }
+            }
             return;
         }
         TLRPC.TL_user self = new TLRPC.TL_user();
@@ -109,6 +145,8 @@ public class LocalMode {
         status.expires = Integer.MAX_VALUE;
         self.status = status;
         self.premium = false;
+        // phase2：非零 access_hash 是头像渲染的前提（见 ensureSeeded 注释）。
+        self.access_hash = self.id;
         fixUserFlags(self);
 
         userConfig.setCurrentUser(self);
@@ -254,6 +292,9 @@ public class LocalMode {
         status.expires = Integer.MAX_VALUE;
         user.status = status;
         user.premium = premium;
+        // phase2：非零 access_hash 是头像渲染的前提（ImageLocation.getForUser
+        // 对 access_hash==0 直接判空）；本地 id 本身即唯一值，请求有总闸不外发。
+        user.access_hash = user.id;
         if (emojiStatusDocId != 0) {
             // 注意（第五步未决项 R-2）：置位前应校验 document 已在本地缓存
             // （§6.3 应对②），校验入口未定，本期先按调用方保证。
@@ -641,6 +682,615 @@ public class LocalMode {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    // ==================================================================
+    // phase2：调试模式系统（用户 2026-12-31 亲定）
+    // - 设置页「调试模式」开关行默认隐藏，设置页帮助区行连点 3 次切换显隐；
+    // - 可见状态与开关状态都存 prefs 持久化，开关默认关；
+    // - 开：点头像切换发话人、长按头像改资料、添加私聊/群、改消息
+    //   时间/内容、改头像、改个人信息；关：全部入口消失、点头像看资料。
+    // 封禁弹窗等正常模式模拟属三期，本期只做到入口消失。
+    // ==================================================================
+    private static final String KEY_DEBUG_ROW_VISIBLE = "local_debug_row_visible";
+    private static final String KEY_DEBUG_ENABLED = "local_debug_enabled";
+
+    public boolean isDebugRowVisible() {
+        return getPrefs().getBoolean(KEY_DEBUG_ROW_VISIBLE, false);
+    }
+
+    public void setDebugRowVisible(boolean visible) {
+        getPrefs().edit().putBoolean(KEY_DEBUG_ROW_VISIBLE, visible).commit();
+    }
+
+    public boolean isDebugEnabled() {
+        return getPrefs().getBoolean(KEY_DEBUG_ENABLED, false);
+    }
+
+    public static boolean isDebugEnabled(int account) {
+        return isLocalMode(account) && getInstance(account).isDebugEnabled();
+    }
+
+    public void setDebugEnabled(boolean enabled) {
+        SharedPreferences prefs = getPrefs();
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(KEY_DEBUG_ENABLED, enabled);
+        if (!enabled) {
+            // 关调试即恢复正常模式：所有对话的发话人选择清回自己，
+            // 否则正常模式下发消息仍会以对方身份发出。
+            for (String key : prefs.getAll().keySet()) {
+                if (key.startsWith(KEY_SPEAKER_PREFIX)) {
+                    editor.remove(key);
+                }
+            }
+        }
+        editor.commit();
+    }
+
+    // ------------------------------------------------------------------
+    // phase2：改用户资料（自己/对方共用）。字段传 null 表示不改该项；
+    // username/phone 传空串表示清空。落盘三处同步：内存 putUser、库
+    // putUsersAndChats、self 时另存账号配置；通知界面刷新名字/头像/电话。
+    // ------------------------------------------------------------------
+    public boolean updateUserProfile(long userId, String firstName, String lastName,
+                                     String username, String phone, Boolean premium) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.User user = controller.getUser(userId);
+            if (user == null && userId == selfId()) {
+                user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            }
+            if (user == null) {
+                return false;
+            }
+            if (firstName != null && firstName.trim().length() > 0) {
+                user.first_name = firstName.trim();
+            }
+            if (lastName != null) {
+                user.last_name = lastName.trim();
+            }
+            if (username != null) {
+                String value = username.trim().replace("@", "");
+                user.username = value.length() > 0 ? value : null;
+            }
+            if (phone != null) {
+                String value = phone.trim();
+                user.phone = value.length() > 0 ? value : null;
+            }
+            if (premium != null) {
+                user.premium = premium;
+            }
+            if (user.access_hash == 0) {
+                user.access_hash = user.id;
+            }
+            fixUserFlags(user);
+            controller.putUser(user, false);
+            ArrayList<TLRPC.User> users = new ArrayList<>();
+            users.add(user);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
+            if (userId == selfId()) {
+                UserConfig.getInstance(currentAccount).saveConfig(false);
+            }
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.updateInterfaces,
+                    MessagesController.UPDATE_MASK_NAME | MessagesController.UPDATE_MASK_AVATAR
+                            | MessagesController.UPDATE_MASK_USER_PHONE);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // phase2：改群资料（群名；头像走 setChatAvatarFromUri）。
+    public boolean updateChatProfile(long chatId, String title) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.Chat chat = controller.getChat(chatId);
+            if (chat == null) {
+                return false;
+            }
+            if (title != null && title.trim().length() > 0) {
+                chat.title = title.trim();
+            }
+            controller.putChat(chat, false);
+            ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+            chats.add(chat);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(new ArrayList<>(), chats, true, false);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.updateInterfaces,
+                    MessagesController.UPDATE_MASK_CHAT_NAME | MessagesController.UPDATE_MASK_CHAT_AVATAR);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // phase2：头像落盘。TL_userProfilePhoto/TL_chatPhoto 序列化只存
+    // photo_id + dc_id，photo_small/big 的 FileLocation 由 readParams 按
+    // volume_id=-photo_id、local_id='a'/'c' 重构；ImageLoader 按该
+    // location 算缓存文件路径（FileLoader.getPathToAttach），文件存在即
+    // 本地加载、不走下载。故把选图缩放后写进 small/big 两个路径，
+    // 再把 photo 对象挂到 user/chat 上落盘即可全线渲染。
+    // ------------------------------------------------------------------
+    private boolean writeAvatarBitmap(Uri uri, File smallFile, File bigFile) {
+        InputStream in = null;
+        try {
+            Context context = ApplicationLoader.applicationContext;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            in = context.getContentResolver().openInputStream(uri);
+            BitmapFactory.decodeStream(in, null, bounds);
+            in.close();
+            in = null;
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= 800 && bounds.outHeight / (sample * 2) >= 800) {
+                sample *= 2;
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = sample;
+            in = context.getContentResolver().openInputStream(uri);
+            Bitmap bitmap = BitmapFactory.decodeStream(in, null, options);
+            in.close();
+            in = null;
+            if (bitmap == null) {
+                return false;
+            }
+            int maxSide = Math.max(bitmap.getWidth(), bitmap.getHeight());
+            if (maxSide > 800) {
+                float scale = 800f / maxSide;
+                bitmap = Bitmap.createScaledBitmap(bitmap,
+                        Math.max(1, Math.round(bitmap.getWidth() * scale)),
+                        Math.max(1, Math.round(bitmap.getHeight() * scale)), true);
+            }
+            for (File file : new File[]{smallFile, bigFile}) {
+                if (file == null) {
+                    continue;
+                }
+                File parent = file.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs();
+                }
+                FileOutputStream out = new FileOutputStream(file);
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                out.flush();
+                out.close();
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private TLRPC.TL_fileLocationToBeDeprecated avatarLocation(long photoId, int localId) {
+        TLRPC.TL_fileLocationToBeDeprecated location = new TLRPC.TL_fileLocationToBeDeprecated();
+        location.volume_id = -photoId;
+        location.local_id = localId;
+        location.dc_id = 2;
+        return location;
+    }
+
+    public boolean setUserAvatarFromUri(long userId, Uri uri) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.User user = controller.getUser(userId);
+            if (user == null && userId == selfId()) {
+                user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            }
+            if (user == null || uri == null) {
+                return false;
+            }
+            long photoId = System.currentTimeMillis();
+            TLRPC.TL_userProfilePhoto photo = new TLRPC.TL_userProfilePhoto();
+            photo.photo_id = photoId;
+            photo.dc_id = 2;
+            photo.photo_small = avatarLocation(photoId, 'a');
+            photo.photo_big = avatarLocation(photoId, 'c');
+            FileLoader fileLoader = FileLoader.getInstance(currentAccount);
+            if (!writeAvatarBitmap(uri, fileLoader.getPathToAttach(photo.photo_small),
+                    fileLoader.getPathToAttach(photo.photo_big))) {
+                return false;
+            }
+            user.photo = photo;
+            if (user.access_hash == 0) {
+                user.access_hash = user.id;
+            }
+            fixUserFlags(user);
+            controller.putUser(user, false);
+            ArrayList<TLRPC.User> users = new ArrayList<>();
+            users.add(user);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
+            if (userId == selfId()) {
+                UserConfig.getInstance(currentAccount).saveConfig(false);
+            }
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean setChatAvatarFromUri(long chatId, Uri uri) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.Chat chat = controller.getChat(chatId);
+            if (chat == null || uri == null) {
+                return false;
+            }
+            long photoId = System.currentTimeMillis();
+            TLRPC.TL_chatPhoto photo = new TLRPC.TL_chatPhoto();
+            photo.photo_id = photoId;
+            photo.dc_id = 2;
+            photo.photo_small = avatarLocation(photoId, 'a');
+            photo.photo_big = avatarLocation(photoId, 'c');
+            FileLoader fileLoader = FileLoader.getInstance(currentAccount);
+            if (!writeAvatarBitmap(uri, fileLoader.getPathToAttach(photo.photo_small),
+                    fileLoader.getPathToAttach(photo.photo_big))) {
+                return false;
+            }
+            chat.photo = photo;
+            controller.putChat(chat, false);
+            ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+            chats.add(chat);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(new ArrayList<>(), chats, true, false);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_CHAT_AVATAR);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // phase2：改已发消息文字。putMessages 是 REPLACE 写（同 uid+mid 覆盖），
+    // 界面走官方 replaceMessagesObjects 通知原地替换；若该条是对话最后
+    // 一条，同步刷新列表预览。不置 edit_date，避免出现「已编辑」标记。
+    // ------------------------------------------------------------------
+    public boolean editLocalMessageText(long dialogId, int mid, String newText) {
+        try {
+            MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
+            TLRPC.Message message = storage.getMessage(dialogId, mid);
+            if (message == null || newText == null) {
+                return false;
+            }
+            message.message = newText;
+            message.entities = null;
+            ArrayList<TLRPC.Message> messages = new ArrayList<>();
+            messages.add(message);
+            storage.putMessages(messages, true, false, false, 0, 0, 0);
+            ArrayList<MessageObject> objects = new ArrayList<>();
+            objects.add(new MessageObject(currentAccount, message, false, false));
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.replaceMessagesObjects, dialogId, objects);
+            refreshDialogPreview(dialogId);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // phase2：改已发消息时间并按时间重排（照 PC 版 fix13 语义）。
+    // 安卓历史顺序由 mid 决定，故做 mid 轮转：取该对话全部消息与现有
+    // mid 集合，目标消息改 date 后全量按 (date, 旧 mid) 排序，把排序后
+    // 的消息依次赋回升序 mid 集合——消息内容（含 from_id/媒体）随行，
+    // 位置与日期分组随之正确。reply_to 指针按旧->新 mid 映射同步修正。
+    // 落盘 putMessages REPLACE 全量重写（升序写入，最后一条 max mid
+    // 触发 dialogs 表 date/top 更新）；界面 replaceMessagesObjects 全量
+    // 替换；列表预览与排序同步刷新。重启后顺序以库为准，不回退。
+    // ------------------------------------------------------------------
+    public boolean retimeLocalMessage(long dialogId, int mid, int newDateSec) {
+        try {
+            MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
+            ArrayList<TLRPC.Message> all = storage.getAllDialogMessages(dialogId);
+            TLRPC.Message target = null;
+            ArrayList<Integer> mids = new ArrayList<>();
+            for (TLRPC.Message message : all) {
+                mids.add(message.id);
+                if (message.id == mid) {
+                    target = message;
+                }
+            }
+            if (target == null || all.isEmpty()) {
+                return false;
+            }
+            target.date = newDateSec;
+            Collections.sort(mids);
+            ArrayList<TLRPC.Message> sorted = new ArrayList<>(all);
+            Collections.sort(sorted, (a, b) -> a.date != b.date
+                    ? Integer.compare(a.date, b.date)
+                    : Integer.compare(a.id, b.id));
+            HashMap<Integer, Integer> idRemap = new HashMap<>();
+            for (int i = 0; i < sorted.size(); i++) {
+                idRemap.put(sorted.get(i).id, mids.get(i));
+            }
+            for (int i = 0; i < sorted.size(); i++) {
+                TLRPC.Message message = sorted.get(i);
+                message.id = mids.get(i);
+                if (message.reply_to != null && message.reply_to.reply_to_msg_id != 0) {
+                    Integer remapped = idRemap.get(message.reply_to.reply_to_msg_id);
+                    if (remapped != null) {
+                        message.reply_to.reply_to_msg_id = remapped;
+                    }
+                }
+            }
+            // sorted 此时即 mid 升序；升序写入保证最后一条推进 dialogs 行。
+            storage.putMessages(sorted, true, false, false, 0, 0, 0);
+            dialogLastMid.put(dialogId, mids.get(mids.size() - 1));
+            ArrayList<MessageObject> objects = new ArrayList<>();
+            for (TLRPC.Message message : sorted) {
+                objects.add(new MessageObject(currentAccount, message, false, false));
+            }
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.replaceMessagesObjects, dialogId, objects);
+            refreshDialogPreview(dialogId);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // phase2：对话列表预览跟随（最后一条消息与时间、列表排序）。
+    // 以库内 max mid 的消息为准重算内存 dialog 与 dialogMessage 缓存。
+    public void refreshDialogPreview(long dialogId) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.Dialog dialog = controller.dialogs_dict.get(dialogId);
+            if (dialog == null) {
+                return;
+            }
+            ArrayList<TLRPC.Message> all = MessagesStorage.getInstance(currentAccount).getAllDialogMessages(dialogId);
+            if (!all.isEmpty()) {
+                TLRPC.Message top = all.get(all.size() - 1);
+                dialog.top_message = top.id;
+                dialog.last_message_date = top.date;
+                ArrayList<MessageObject> preview = new ArrayList<>();
+                preview.add(new MessageObject(currentAccount, top, false, false));
+                controller.dialogMessage.put(dialogId, preview);
+            }
+            controller.sortDialogs(null);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+        } catch (Exception e) {
+            // 预览刷新失败不影响已落盘的数据，重启后从库重载即正确。
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // phase2：头像选图（系统相册）。pending 状态静态保存，宿主 fragment
+    // 在 onActivityResultFragment 里转交 handleAvatarActivityResult。
+    // type: 0=给用户换头像 1=给群换头像 2=只回传 Uri（新建联系人/群时
+    // 对象尚不存在，先存 Uri 建完再应用）。
+    // ------------------------------------------------------------------
+    public static final int REQUEST_LOCAL_AVATAR = 9907;
+
+    public interface UriCallback {
+        void accept(Uri uri);
+    }
+    private static int pendingAvatarType = -1;
+    private static long pendingAvatarId;
+    private static UriCallback pendingAvatarUriCallback;
+    private static Runnable pendingAvatarDone;
+
+    public void startAvatarPick(BaseFragment fragment, int type, long targetId,
+                                UriCallback uriCallback, Runnable onDone) {
+        if (fragment == null) {
+            return;
+        }
+        pendingAvatarType = type;
+        pendingAvatarId = targetId;
+        pendingAvatarUriCallback = uriCallback;
+        pendingAvatarDone = onDone;
+        Intent intent = new Intent(Intent.ACTION_PICK);
+        intent.setType("image/*");
+        fragment.startActivityForResult(intent, REQUEST_LOCAL_AVATAR);
+    }
+
+    public boolean handleAvatarActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQUEST_LOCAL_AVATAR) {
+            return false;
+        }
+        int type = pendingAvatarType;
+        long targetId = pendingAvatarId;
+        UriCallback uriCallback = pendingAvatarUriCallback;
+        Runnable onDone = pendingAvatarDone;
+        pendingAvatarType = -1;
+        pendingAvatarUriCallback = null;
+        pendingAvatarDone = null;
+        if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            boolean ok = true;
+            if (type == 0) {
+                ok = setUserAvatarFromUri(targetId, uri);
+            } else if (type == 1) {
+                ok = setChatAvatarFromUri(targetId, uri);
+            } else if (type == 2 && uriCallback != null) {
+                uriCallback.accept(uri);
+            }
+            Context context = ApplicationLoader.applicationContext;
+            if (context != null && type != 2) {
+                Toast.makeText(context, ok ? "头像已更新" : "头像更新失败", Toast.LENGTH_SHORT).show();
+            }
+        }
+        if (onDone != null) {
+            onDone.run();
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // phase2：编辑对话框（调试模式）。全部收口在此，宿主 fragment 只传
+    // 目标 id；保存即落盘并通知界面刷新。表单为原生 AlertDialog 形态，
+    // 与既有本地助手/新建联系人表单一致。
+    // ------------------------------------------------------------------
+    private EditText addEditField(Context context, LinearLayout layout, String hint, String value, int inputType) {
+        EditText edit = new EditText(context);
+        edit.setHint(hint);
+        if (value != null) {
+            edit.setText(value);
+        }
+        if (inputType != 0) {
+            edit.setInputType(inputType);
+        }
+        layout.addView(edit);
+        return edit;
+    }
+
+    /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、头像。 */
+    public void showEditUserDialog(BaseFragment fragment, long userId, Runnable onDone) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(userId);
+        if (user == null && userId == selfId()) {
+            user = UserConfig.getInstance(currentAccount).getCurrentUser();
+        }
+        if (user == null) {
+            return;
+        }
+        LinearLayout layout = new LinearLayout(activity);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
+        layout.setPadding(pad, pad / 2, pad, 0);
+        EditText firstNameEdit = addEditField(activity, layout, "昵称", user.first_name, 0);
+        EditText lastNameEdit = addEditField(activity, layout, "姓氏（可空）", user.last_name, 0);
+        EditText usernameEdit = addEditField(activity, layout, "用户名（可空）", user.username, 0);
+        EditText phoneEdit = addEditField(activity, layout, "手机号（可空）", user.phone, InputType.TYPE_CLASS_PHONE);
+        CheckBox premiumCheck = new CheckBox(activity);
+        premiumCheck.setText("会员（Premium 星标）");
+        premiumCheck.setChecked(user.premium);
+        layout.addView(premiumCheck);
+        Button avatarButton = new Button(activity);
+        avatarButton.setText("更换头像");
+        layout.addView(avatarButton);
+        ScrollView scrollView = new ScrollView(activity);
+        scrollView.addView(layout);
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle(userId == selfId() ? "修改我的资料" : "修改对方资料")
+                .setView(scrollView)
+                .setPositiveButton("保存", (d, which) -> {
+                    boolean ok = updateUserProfile(userId,
+                            firstNameEdit.getText().toString(),
+                            lastNameEdit.getText().toString(),
+                            usernameEdit.getText().toString(),
+                            phoneEdit.getText().toString(),
+                            premiumCheck.isChecked());
+                    Toast.makeText(activity, ok ? "资料已更新" : "保存失败", Toast.LENGTH_SHORT).show();
+                    if (onDone != null) {
+                        onDone.run();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        avatarButton.setOnClickListener(v -> {
+            // 先保存当前表单再选图，避免选图回来表单丢失。
+            updateUserProfile(userId,
+                    firstNameEdit.getText().toString(),
+                    lastNameEdit.getText().toString(),
+                    usernameEdit.getText().toString(),
+                    phoneEdit.getText().toString(),
+                    premiumCheck.isChecked());
+            dialog.dismiss();
+            startAvatarPick(fragment, 0, userId, null, onDone);
+        });
+        dialog.show();
+    }
+
+    /** 改群资料：群名、头像。 */
+    public void showEditChatDialog(BaseFragment fragment, long chatId, Runnable onDone) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(chatId);
+        if (chat == null) {
+            return;
+        }
+        LinearLayout layout = new LinearLayout(activity);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
+        layout.setPadding(pad, pad / 2, pad, 0);
+        EditText titleEdit = addEditField(activity, layout, "群名称", chat.title, 0);
+        Button avatarButton = new Button(activity);
+        avatarButton.setText("更换群头像");
+        layout.addView(avatarButton);
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle("修改群资料")
+                .setView(layout)
+                .setPositiveButton("保存", (d, which) -> {
+                    boolean ok = updateChatProfile(chatId, titleEdit.getText().toString());
+                    Toast.makeText(activity, ok ? "群资料已更新" : "保存失败", Toast.LENGTH_SHORT).show();
+                    if (onDone != null) {
+                        onDone.run();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        avatarButton.setOnClickListener(v -> {
+            updateChatProfile(chatId, titleEdit.getText().toString());
+            dialog.dismiss();
+            startAvatarPick(fragment, 1, chatId, null, onDone);
+        });
+        dialog.show();
+    }
+
+    /** 改已发消息文字（长按消息菜单入口）。 */
+    public void showEditMessageTextDialog(BaseFragment fragment, long dialogId, int mid, String currentText, Runnable onDone) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        EditText edit = new EditText(activity);
+        edit.setText(currentText != null ? currentText : "");
+        edit.setSelection(edit.getText().length());
+        int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
+        edit.setPadding(pad, pad / 2, pad, pad / 2);
+        new AlertDialog.Builder(activity)
+                .setTitle("修改聊天内容")
+                .setView(edit)
+                .setPositiveButton("保存", (d, which) -> {
+                    boolean ok = editLocalMessageText(dialogId, mid, edit.getText().toString());
+                    Toast.makeText(activity, ok ? "内容已更新" : "保存失败", Toast.LENGTH_SHORT).show();
+                    if (onDone != null) {
+                        onDone.run();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 改已发消息详细时间（日期+时间两段选择，预填当前时刻），改完重排。 */
+    public void showRetimeDialog(BaseFragment fragment, long dialogId, int mid, int currentDateSec, Runnable onDone) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        Calendar calendar = Calendar.getInstance();
+        calendar.setTimeInMillis(currentDateSec * 1000L);
+        new DatePickerDialog(activity, (dateView, year, month, dayOfMonth) -> {
+            new TimePickerDialog(activity, (timeView, hourOfDay, minute) -> {
+                Calendar result = Calendar.getInstance();
+                result.set(year, month, dayOfMonth, hourOfDay, minute, 0);
+                result.set(Calendar.MILLISECOND, 0);
+                int newDateSec = (int) (result.getTimeInMillis() / 1000L);
+                boolean ok = retimeLocalMessage(dialogId, mid, newDateSec);
+                Toast.makeText(activity, ok ? "时间已更新" : "保存失败", Toast.LENGTH_SHORT).show();
+                if (onDone != null) {
+                    onDone.run();
+                }
+            }, calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.MINUTE), true).show();
+        }, calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH), calendar.get(Calendar.DAY_OF_MONTH)).show();
     }
 
     // ------------------------------------------------------------------
