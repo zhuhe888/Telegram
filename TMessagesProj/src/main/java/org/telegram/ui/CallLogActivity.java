@@ -1104,6 +1104,16 @@ public class CallLogActivity extends BaseFragment implements NotificationCenter.
 	}
 
 	private void deleteAllMessages(boolean revoke) {
+		if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+			java.util.ArrayList<Integer> ids = new java.util.ArrayList<>();
+			for (CallLogRow row : calls) for (TLRPC.Message m : row.calls) ids.add(m.id);
+			if (!ids.isEmpty()) getMessagesController().deleteMessages(ids, null, null, 0, 0, revoke, 0);
+			calls.clear();
+			if (otherItem != null) otherItem.setVisibility(View.GONE);
+			if (emptyView != null) emptyView.showTextView();
+			if (listView != null) listView.adapter.update(true);
+			return;
+		}
 		TLRPC.TL_messages_deletePhoneCallHistory req = new TLRPC.TL_messages_deletePhoneCallHistory();
 		req.revoke = revoke;
 		getConnectionsManager().sendRequest(req, (response, error) -> {
@@ -1195,6 +1205,42 @@ public class CallLogActivity extends BaseFragment implements NotificationCenter.
 
 	private void getCalls(int max_id, final int count) {
 		if (loading) {
+			return;
+		}
+		if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+			// impl4 B-11: read local call service messages, never skeleton-wait.
+			loading = true;
+			if (emptyView != null && !firstLoaded) {
+				emptyView.showProgress();
+			}
+			org.telegram.messenger.MessagesStorage.getInstance(currentAccount).searchLocalMessages(0, "", max_id, 500, messages -> {
+				int added = 0;
+				for (TLRPC.Message msg : messages) {
+					if (added >= count) break;
+					if (msg.action == null || !(msg.action instanceof TLRPC.TL_messageActionPhoneCall || msg.action instanceof TLRPC.TL_messageActionConferenceCall)) continue;
+					long fromId = MessageObject.getFromChatId(msg);
+					long userID = fromId == getUserConfig().getClientUserId() ? (msg.peer_id != null ? msg.peer_id.user_id : 0) : fromId;
+					int callType = fromId == getUserConfig().getClientUserId() ? TYPE_OUT : TYPE_IN;
+					TLRPC.PhoneCallDiscardReason reason = msg.action.reason;
+					if (callType == TYPE_IN && (reason instanceof TLRPC.TL_phoneCallDiscardReasonMissed || reason instanceof TLRPC.TL_phoneCallDiscardReasonBusy)) callType = TYPE_MISSED_IN;
+					if (callType == TYPE_OUT && (reason instanceof TLRPC.TL_phoneCallDiscardReasonMissed || reason instanceof TLRPC.TL_phoneCallDiscardReasonBusy)) callType = TYPE_MISSED_OUT;
+					CallLogRow row = new CallLogRow();
+					row.calls.add(msg);
+					TLRPC.User user = getMessagesController().getUser(userID);
+					if (user != null) row.users.add(user);
+					row.type = callType;
+					row.video = msg.action.video;
+					calls.add(row);
+					added++;
+				}
+				endReached = true;
+				loading = false;
+				if (!firstLoaded) resumeDelayedFragmentAnimation();
+				firstLoaded = true;
+				if (otherItem != null) otherItem.setVisibility(calls.isEmpty() ? View.GONE : View.VISIBLE);
+				if (emptyView != null) emptyView.showTextView();
+				if (listView != null) listView.adapter.update(true);
+			});
 			return;
 		}
 		loading = true;
