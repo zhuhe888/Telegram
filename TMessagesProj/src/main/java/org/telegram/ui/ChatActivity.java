@@ -3206,7 +3206,7 @@ public class ChatActivity extends BaseFragment implements
                 messagesSearchListView.getLayoutManager().scrollToPosition(0);
             }
             updateSearchListEmptyView();
-            hashtagSearchEmptyView.showProgress(true);
+            hashtagSearchEmptyView.showProgress(!getUserConfig().isLocalMode());
             firstLoadMessages();
         }
     }
@@ -4254,6 +4254,20 @@ public class ChatActivity extends BaseFragment implements
                 jumpToDate(date);
             });
             actionBar.setTitle(LocaleController.formatDateChat(startLoadFromDate, false));
+            if (getUserConfig().isLocalMode()) {
+                actionBar.setSubtitle("");
+                getMessagesStorage().searchLocalMessages(dialog_id, "", 0, 10000, messages -> {
+                    int count = 0;
+                    for (TLRPC.Message m : messages) {
+                        if (m.date >= date && m.date < date + 60 * 60 * 24) count++;
+                    }
+                    if (count != 0) {
+                        actionBar.setSubtitle(LocaleController.formatPluralString("messages", count));
+                    } else {
+                        actionBar.setSubtitle(getString(R.string.NoMessagesForThisDay));
+                    }
+                });
+            } else {
             actionBar.setSubtitle(getString(R.string.Loading));
 
             TLRPC.TL_messages_getHistory gh1 = new TLRPC.TL_messages_getHistory();
@@ -4297,6 +4311,7 @@ public class ChatActivity extends BaseFragment implements
                 }
             });
             getConnectionsManager().bindRequestToGuid(req, classGuid);
+            }
         } else {
             actionBar.addView(avatarContainer, 0, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT, Gravity.TOP | Gravity.LEFT, !inPreviewMode ? 52 : 0, 0, 52, 0));
             actionBar.createMenu().bringToFront();
@@ -10010,6 +10025,9 @@ public class ChatActivity extends BaseFragment implements
     }
 
     private void createTranslateButton() {
+        if (getUserConfig().isLocalMode()) {
+            return;
+        }
         if (translateButton != null || getContext() == null) {
             return;
         }
@@ -11953,7 +11971,7 @@ public class ChatActivity extends BaseFragment implements
         if (translateItem == null) {
             return;
         }
-        translateItem.setVisibility(getMessagesController().getTranslateController().isTranslateDialogHidden(getDialogId()) && getMessagesController().getTranslateController().isDialogTranslatable(getDialogId()) ? View.VISIBLE : View.GONE);
+        translateItem.setVisibility(!getUserConfig().isLocalMode() && getMessagesController().getTranslateController().isTranslateDialogHidden(getDialogId()) && getMessagesController().getTranslateController().isDialogTranslatable(getDialogId()) ? View.VISIBLE : View.GONE);
     }
 
     private Animator infoTopViewAnimator;
@@ -15083,6 +15101,10 @@ public class ChatActivity extends BaseFragment implements
     }
 
     private void requestLinkPreview(TL_account.getWebPagePreview req, Utilities.Callback2<Boolean, TLRPC.WebPage> done) {
+        if (getUserConfig().isLocalMode()) {
+            done.run(false, null);
+            return;
+        }
         cancelSearchLinks();
         linkSearchRequestId = getConnectionsManager().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (response, error) -> {
             linkSearchRequestId = 0;
@@ -34360,7 +34382,7 @@ public class ChatActivity extends BaseFragment implements
         updatePinnedMessageView(true);
         updateVisibleRows();
 
-        if (!asSuggestion && !messageObject.scheduled && !messageObject.isQuickReply() && chatMode != MODE_WELCOME_MESSAGES) {
+        if (!asSuggestion && !messageObject.scheduled && !messageObject.isQuickReply() && chatMode != MODE_WELCOME_MESSAGES && !getUserConfig().isLocalMode()) {
             TLRPC.TL_messages_getMessageEditData req = new TLRPC.TL_messages_getMessageEditData();
             req.peer = getMessagesController().getInputPeer(dialog_id);
             req.id = messageObject.getId();
@@ -35436,6 +35458,17 @@ public class ChatActivity extends BaseFragment implements
                     builder.setMessage(LocaleController.getString(R.string.StopPollAlertText));
                 }
                 builder.setPositiveButton(LocaleController.getString(R.string.Stop), (dialogInterface, i) -> {
+                    if (getUserConfig().isLocalMode()) {
+                        if (object.messageOwner.media instanceof TLRPC.TL_messageMediaPoll) {
+                            TLRPC.TL_messageMediaPoll mp = (TLRPC.TL_messageMediaPoll) object.messageOwner.media;
+                            if (mp.poll != null) mp.poll.closed = true;
+                            java.util.ArrayList<TLRPC.Message> ms = new java.util.ArrayList<>();
+                            ms.add(object.messageOwner);
+                            getMessagesStorage().putMessages(ms, true, false, false, 0, 0, 0);
+                            updateVisibleRows();
+                        }
+                        return;
+                    }
                     final AlertDialog[] progressDialog = new AlertDialog[]{new AlertDialog(getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER, themeDelegate)};
                     TLRPC.TL_messages_editMessage req = new TLRPC.TL_messages_editMessage();
                     TLRPC.TL_messageMediaPoll mediaPoll = (TLRPC.TL_messageMediaPoll) object.messageOwner.media;
@@ -45911,7 +45944,9 @@ public class ChatActivity extends BaseFragment implements
             dialog.setScrim(cell, link, null);
             showDialog(dialog);
         };
-        if (true || BuildVars.DEBUG_PRIVATE_VERSION) {
+        if (getUserConfig().isLocalMode()) {
+            open.run(cachedObject, false);
+        } else if (true || BuildVars.DEBUG_PRIVATE_VERSION) {
             TL_account.checkUsername req2 = new TL_account.checkUsername();
             req2.username = username;
             int reqId2 = getConnectionsManager().sendRequest(req2, (res2, err2) -> AndroidUtilities.runOnUIThread(() -> {
@@ -46154,6 +46189,8 @@ public class ChatActivity extends BaseFragment implements
                     AndroidUtilities.runOnUIThread(() -> open.run(user2));
                 });
             }
+        } else if (getUserConfig().isLocalMode()) {
+            open.run(null);
         } else {
             TLRPC.TL_contacts_resolvePhone req = new TLRPC.TL_contacts_resolvePhone();
             req.phone = PhoneFormat.stripExceptNumbers(phone);
@@ -47941,9 +47978,14 @@ public class ChatActivity extends BaseFragment implements
 
     private void loadLastUnreadMention() {
         wasManualScroll = true;
-        if (hasAllMentionsLocal) {
+        if (hasAllMentionsLocal || getUserConfig().isLocalMode()) {
             getMessagesStorage().getUnreadMention(dialog_id, getTopicId(), param -> {
                 if (param == 0) {
+                    if (getUserConfig().isLocalMode()) {
+                        newMentionsCount = 0;
+                        showMentionDownButton(false, true);
+                        return;
+                    }
                     hasAllMentionsLocal = false;
                     loadLastUnreadMention();
                 } else {
