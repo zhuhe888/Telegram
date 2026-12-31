@@ -1360,8 +1360,6 @@ public class LocalMode {
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
                 if (userId == selfId()) {
                     UserConfig.getInstance(currentAccount).saveConfig(false);
-                } else {
-                    ensureLocalContact(userId);
                 }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
@@ -2244,8 +2242,6 @@ public class LocalMode {
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
                 if (userId == selfId()) {
                     UserConfig.getInstance(currentAccount).saveConfig(false);
-                } else {
-                    ensureLocalContact(userId);
                 }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.userEmojiStatusUpdated, user);
