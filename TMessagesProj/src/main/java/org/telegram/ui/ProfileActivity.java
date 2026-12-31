@@ -13318,8 +13318,17 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     }
 
     @Override
-    public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
-        if (imageUpdater != null) {
+        public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+            // fix-phase2bugs：本地选图回传先交 LocalMode。旧版只转 imageUpdater，
+            // 从资料页改头像选完图被吞、头像不生效。
+            if (getUserConfig().isLocalMode()
+                    && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .handleAvatarActivityResult(requestCode, resultCode, data)) {
+                updateProfileData(true);
+                createActionBarMenu(false);
+                return;
+            }
+            if (imageUpdater != null) {
             imageUpdater.onActivityResult(requestCode, resultCode, data);
         }
     }
