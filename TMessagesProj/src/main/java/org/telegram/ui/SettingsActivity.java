@@ -377,6 +377,17 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
                 return;
             }
+            if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                // final-fix：调试开点头像走本地表单（含更换头像），不走原生上传。
+                org.telegram.messenger.local.LocalMode localMode =
+                        org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+                localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                    if (listView != null && listView.adapter != null) {
+                        listView.adapter.update(true);
+                    }
+                });
+                return;
+            }
             TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(UserConfig.getInstance(currentAccount).getClientUserId());
             if (user == null) {
                 user = UserConfig.getInstance(currentAccount).getCurrentUser();
