@@ -4885,6 +4885,13 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (topicId != 0 || isSearchingStories()) {
             return;
         }
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(profileActivity.getCurrentAccount())) {
+            // impl4 B-31: no server positions; mark loaded, no fast-scroll skeleton loop.
+            for (int k = 0; k < supportedFastScrollTypes.length; k++) {
+                sharedMediaData[supportedFastScrollTypes[k]].fastScrollDataLoaded = true;
+            }
+            return;
+        }
         for (int k = 0; k < supportedFastScrollTypes.length; k++) {
             int type = supportedFastScrollTypes[k];
             if ((sharedMediaData[type].fastScrollDataLoaded && !force) || DialogObject.isEncryptedDialog(dialog_id)) {
@@ -9097,6 +9104,37 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 notifyDataSetChanged();
                 return;
             }
+            if (org.telegram.messenger.local.LocalMode.isLocalMode(profileActivity.getCurrentAccount())) {
+                // impl4 B-15: profile media search reads local DB, progress always closes.
+                final int currentReqIdLocal = ++lastReqId;
+                searchesInProgress++;
+                org.telegram.messenger.MessagesStorage.getInstance(profileActivity.getCurrentAccount())
+                    .searchLocalMessages(did, query, max_id, 50, messages -> {
+                        if (currentReqIdLocal != lastReqId) {
+                            searchesInProgress = Math.max(0, searchesInProgress - 1);
+                            return;
+                        }
+                        ArrayList<MessageObject> objects = new ArrayList<>();
+                        for (TLRPC.Message message : messages) {
+                            objects.add(new MessageObject(profileActivity.getCurrentAccount(), message, false, true));
+                        }
+                        globalSearch = objects;
+                        searchesInProgress = Math.max(0, searchesInProgress - 1);
+                        int count = getItemCount();
+                        if (searchesInProgress == 0 || count != 0) {
+                            switchToCurrentSelectedMode(false);
+                        }
+                        for (int a = 0; a < mediaPages.length; a++) {
+                            if (mediaPages[a].selectedType == currentType && searchesInProgress == 0 && count == 0) {
+                                mediaPages[a].emptyView.title.setText(LocaleController.formatString("NoResultFoundFor", R.string.NoResultFoundFor, query));
+                                mediaPages[a].emptyView.button.setVisibility(View.GONE);
+                                mediaPages[a].emptyView.showProgress(false, true);
+                            }
+                        }
+                        notifyDataSetChanged();
+                    });
+                return;
+            }
             TLRPC.TL_messages_search req = new TLRPC.TL_messages_search();
             req.limit = 50;
             req.offset_id = max_id;
@@ -10212,6 +10250,28 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
         private void getChats(long max_id, final int count) {
             if (loading) {
+                return;
+            }
+            if (org.telegram.messenger.local.LocalMode.isLocalMode(profileActivity.getCurrentAccount())) {
+                // impl4 B-14: common groups computed from local chats + ChatFull participants.
+                long userId = getUserId();
+                long selfId = profileActivity.getUserConfig().getClientUserId();
+                chats.clear();
+                for (TLRPC.Chat chat : profileActivity.getMessagesController().getChats().values()) {
+                    if (chat == null || ChatObject.isChannelAndNotMegaGroup(chat)) continue;
+                    TLRPC.ChatFull full = profileActivity.getMessagesController().getChatFull(chat.id);
+                    if (full == null || full.participants == null || full.participants.participants == null) continue;
+                    boolean hasUser = false, hasSelf = false;
+                    for (TLRPC.ChatParticipant p : full.participants.participants) {
+                        if (p.user_id == userId) hasUser = true;
+                        if (p.user_id == selfId) hasSelf = true;
+                    }
+                    if (hasUser && hasSelf) chats.add(chat);
+                }
+                loading = false;
+                firstLoaded = true;
+                endReached = true;
+                notifyDataSetChanged();
                 return;
             }
             TLRPC.TL_messages_getCommonChats req = new TLRPC.TL_messages_getCommonChats();
