@@ -417,6 +417,7 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
     }
 
     private void loadLinksCount() {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) return;
         TLRPC.TL_messages_getExportedChatInvites req = new TLRPC.TL_messages_getExportedChatInvites();
         req.peer = getMessagesController().getInputPeer(-chatId);
         req.admin_id = getMessagesController().getInputUser(getUserConfig().getCurrentUser());
@@ -2125,6 +2126,16 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
                 getConnectionsManager().cancelRequest(reqId, true);
             });
             progressDialog.show();
+            return;
+        }
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && currentChat != null) {
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                .updateChatProfile(chatId, nameTextView.getText().toString());
+            if (info != null && descriptionTextView != null) {
+                info.about = descriptionTextView.getText().toString();
+                getMessagesStorage().updateChatInfo(info, false);
+            }
+            finishFragment();
             return;
         }
         if (!ChatObject.isChannel(currentChat) && (!historyHidden || forum)) {
