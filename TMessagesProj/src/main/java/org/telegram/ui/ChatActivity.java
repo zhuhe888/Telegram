@@ -1737,6 +1737,7 @@ public class ChatActivity extends BaseFragment implements
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
     private final static int local_speaker = 76;
+    private final static int local_group_call = 77;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -4022,8 +4023,14 @@ public class ChatActivity extends BaseFragment implements
                     if (!getMessagesController().getTranslateController().toggleTranslatingDialog(getDialogId(), true)) {
                         updateTopPanel(true);
                     }
+                } else if (id == local_group_call) {
+                    // phase3：群语音聊天选时长落 GroupCall 记录。
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showCallDurationDialog(ChatActivity.this, dialog_id, false);
                 } else if (id == call || id == video_call) {
-                    if (currentUser != null && getParentActivity() != null) {
+                    if (getUserConfig().isLocalMode()) {
+                        // phase3：本地通话选时长落记录，不进真 VoIP。
+                        org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showCallDurationDialog(ChatActivity.this, dialog_id, id == video_call);
+                    } else if (currentUser != null && getParentActivity() != null) {
                         VoIPHelper.startCall(currentUser, id == video_call, userInfo != null && userInfo.video_calls_available, getParentActivity(), getMessagesController().getUserFull(currentUser.id), getAccountInstance());
                     }
                 } else if (id == change_colors) {
@@ -4452,6 +4459,10 @@ public class ChatActivity extends BaseFragment implements
                 // 本地离线模式（phase2 调试模式）：顶栏菜单「以…身份发送」
                 // 仅调试开时出现；调试关入口消失（正常模式）。
                 headerItem.lazilyAddSubItem(local_speaker, R.drawable.msg_callback, "以…身份发送");
+            }
+            if (getUserConfig().isLocalMode() && currentChat != null) {
+                // phase3：群聊顶栏菜单语音聊天入口（选时长落记录）。
+                headerItem.lazilyAddSubItem(local_group_call, R.drawable.msg_callback, "语音聊天");
             }
             if (currentChat != null) {
                 headerItem.lazilyAddSubItem(open_direct, R.drawable.msg_markunread, getString(R.string.ChannelOpenDirect));
@@ -21343,7 +21354,10 @@ public class ChatActivity extends BaseFragment implements
         // 与本页既有 0/1/2/21 不冲突）。
         if (getUserConfig().isLocalMode()
                 && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
-                        .handleAvatarActivityResult(requestCode, resultCode, data)) {
+                        .handleAvatarActivityResult(requestCode, resultCode, data)
+                || getUserConfig().isLocalMode()
+                && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .handleIconActivityResult(requestCode, resultCode, data)) {
             return;
         }
         if (resultCode == Activity.RESULT_OK) {
@@ -31959,6 +31973,10 @@ public class ChatActivity extends BaseFragment implements
                 StarsIntroActivity.showTransactionSheet(getContext(), currentAccount, message.messageOwner.date, action, resourceProvider);
                 return true;
             } else if (message.messageOwner.action instanceof TLRPC.TL_messageActionGroupCall || message.messageOwner.action instanceof TLRPC.TL_messageActionInviteToGroupCall || message.messageOwner.action instanceof TLRPC.TL_messageActionGroupCallScheduled) {
+                if (getUserConfig().isLocalMode()) {
+                    // phase3：本地群通话记录点击不进 VoIP。
+                    return true;
+                }
                 if (getParentActivity() == null) {
                     return false;
                 }
@@ -40757,7 +40775,11 @@ public class ChatActivity extends BaseFragment implements
         @Override
         public void didPressOther(ChatMessageCell cell, float otherX, float otherY) {
             MessageObject messageObject = cell.getMessageObject();
-            if (messageObject.type == MessageObject.TYPE_PHONE_CALL) {
+            if (messageObject.type == MessageObject.TYPE_PHONE_CALL && getUserConfig().isLocalMode()) {
+                // phase3：本地通话记录点击改选时长再落一条，不回拨真 VoIP。
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showCallDurationDialog(ChatActivity.this, dialog_id, messageObject.isVideoCall());
+            } else if (messageObject.type == MessageObject.TYPE_PHONE_CALL) {
                 if (messageObject.messageOwner.action instanceof TLRPC.TL_messageActionConferenceCall) {
                     final TLRPC.TL_messageActionConferenceCall action = (TLRPC.TL_messageActionConferenceCall) messageObject.messageOwner.action;
                     final HashSet<Long> participants = new HashSet<>();
