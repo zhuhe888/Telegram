@@ -7880,6 +7880,31 @@ public class MessagesController extends BaseController implements NotificationCe
         if (loadingFullChats.contains(chatId) || !force && loaded) {
             return;
         }
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式：群资料读本地 ChatFull（建群时已落盘），缺失才合成空壳；
+            // 不等 getFullChat 回调，loading 标志不残留。
+            TLRPC.ChatFull chatFull = fullChats.get(chatId);
+            if (chatFull == null) {
+                TLRPC.TL_chatFull localFull = new TLRPC.TL_chatFull();
+                localFull.id = chatId;
+                localFull.about = "";
+                TLRPC.TL_chatParticipants participants = new TLRPC.TL_chatParticipants();
+                participants.chat_id = chatId;
+                participants.version = 1;
+                localFull.participants = participants;
+                localFull.notify_settings = new TLRPC.TL_peerNotifySettings();
+                TLRPC.Chat chat = getChat(chatId);
+                localFull.participants_count = chat != null ? chat.participants_count : 0;
+                chatFull = localFull;
+                fullChats.put(chatId, chatFull);
+                getMessagesStorage().updateChatInfo(chatFull, false);
+            }
+            loadingFullChats.remove(chatId);
+            loadedFullChats.put(chatId, System.currentTimeMillis());
+            TLRPC.ChatFull finalChatFull = chatFull;
+            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.chatInfoDidLoad, finalChatFull, classGuid, false, true));
+            return;
+        }
         loadingFullChats.add(chatId);
         TLObject request;
         long dialogId = -chatId;
@@ -8011,6 +8036,34 @@ public class MessagesController extends BaseController implements NotificationCe
     }
     public void loadFullUser(final TLRPC.User user, int classGuid, boolean force, Utilities.Callback<TLRPC.UserFull> whenReceivedFullUser) {
         if (user == null || whenReceivedFullUser == null && (loadingFullUsers.contains(user.id) || !force && loadedFullUsers.get(user.id) > 0)) {
+            return;
+        }
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式：资料页读本地合成 UserFull，不等 getFullUser 回调；
+            // settings/notify_settings 必须非 null（TL_userFull 无条件序列化）。
+            TLRPC.UserFull userFull = fullUsers.get(user.id);
+            if (userFull == null) {
+                TLRPC.TL_userFull localFull = new TLRPC.TL_userFull();
+                localFull.id = user.id;
+                localFull.user = user;
+                localFull.about = "";
+                localFull.settings = new TLRPC.TL_peerSettings();
+                localFull.notify_settings = new TLRPC.TL_peerNotifySettings();
+                localFull.common_chats_count = 0;
+                localFull.blocked = false;
+                userFull = localFull;
+                fullUsers.put(user.id, userFull);
+                getMessagesStorage().updateUserInfo(userFull, false);
+            } else if (userFull.user == null) {
+                userFull.user = user;
+            }
+            loadingFullUsers.remove(user.id);
+            loadedFullUsers.put(user.id, System.currentTimeMillis());
+            if (whenReceivedFullUser != null) {
+                whenReceivedFullUser.run(userFull);
+            }
+            TLRPC.UserFull finalUserFull = userFull;
+            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.userInfoDidLoad, user.id, finalUserFull));
             return;
         }
         loadingFullUsers.add(user.id);
@@ -8410,6 +8463,11 @@ public class MessagesController extends BaseController implements NotificationCe
             dialogId = -currentChat.id;
         }
         if (loadingPeerSettings.indexOfKey(dialogId) >= 0) {
+            return;
+        }
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式无举报/拉黑横幅设置可拉，不等 getPeerSettings 回调。
+            loadingPeerSettings.remove(dialogId);
             return;
         }
         if (BuildVars.LOGS_ENABLED) {
@@ -9665,6 +9723,14 @@ public class MessagesController extends BaseController implements NotificationCe
         if (cacheOnly) {
             return;
         }
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式删消息已在上方落本地库并通知 UI；不建 pending task、
+            // 不等 deleteMessages 网络确认（旧 pending task 顺手清掉防重启重放）。
+            if (taskId != 0) {
+                getMessagesStorage().removePendingTask(taskId);
+            }
+            return;
+        }
 
         long newTaskId;
         if (scheduled) {
@@ -10520,6 +10586,16 @@ public class MessagesController extends BaseController implements NotificationCe
             return;
         }
 
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式删对话/清空历史已在上方落本地库并通知 UI；
+            // 不建 pending task、不等 deleteHistory 网络确认。
+            if (taskId != 0) {
+                getMessagesStorage().removePendingTask(taskId);
+            }
+            getMessagesStorage().onDeleteQueryComplete(did);
+            return;
+        }
+
         if (!DialogObject.isEncryptedDialog(did)) {
             if (peer == null) {
                 peer = getInputPeer(did);
@@ -10830,7 +10906,8 @@ public class MessagesController extends BaseController implements NotificationCe
         checkReadTasks();
 
         if (getUserConfig().isClientActivated()) {
-            if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {
+            // 本地模式在线状态读本地 user.status，不上报 updateStatus 等回调。
+            if (!getUserConfig().isLocalMode() && !ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {
                 if (ApplicationLoader.mainInterfacePausedStageQueueTime != 0 && Math.abs(ApplicationLoader.mainInterfacePausedStageQueueTime - System.currentTimeMillis()) > 1000) {
                     if (statusSettingState != 1 && (lastStatusUpdateTime == 0 || Math.abs(System.currentTimeMillis() - lastStatusUpdateTime) >= 55000 || offlineSent)) {
                         statusSettingState = 1;
@@ -10855,7 +10932,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         });
                     }
                 }
-            } else if (statusSettingState != 2 && !offlineSent && Math.abs(System.currentTimeMillis() - getConnectionsManager().getPauseTime()) >= 2000) {
+            } else if (!getUserConfig().isLocalMode() && statusSettingState != 2 && !offlineSent && Math.abs(System.currentTimeMillis() - getConnectionsManager().getPauseTime()) >= 2000) {
                 statusSettingState = 2;
                 if (statusRequest != 0) {
                     getConnectionsManager().cancelRequest(statusRequest, true);
@@ -11830,7 +11907,9 @@ public class MessagesController extends BaseController implements NotificationCe
         if (BuildVars.LOGS_ENABLED && loaderLogger == null && mode == 0) {
             loaderLogger = new Timer("MessageLoaderLogger dialogId=" + dialogId + " index=" + loadIndex + " count=" + count);
         }
-        if ((threadMessageId == 0 || isTopic || mode == ChatActivity.MODE_SUGGESTIONS || mode == ChatActivity.MODE_SAVED || mode == ChatActivity.MODE_QUICK_REPLIES || mode == ChatActivity.MODE_WELCOME_MESSAGES) && mode != ChatActivity.MODE_PINNED && (fromCache || DialogObject.isEncryptedDialog(dialogId))) {
+        // 本地模式（fix-history 全量本地应答）：历史一律读本地 DB，
+        // 绝不走 getHistory 等一个被总闸丢弃、永不回来的网络回调。
+        if ((threadMessageId == 0 || isTopic || mode == ChatActivity.MODE_SUGGESTIONS || mode == ChatActivity.MODE_SAVED || mode == ChatActivity.MODE_QUICK_REPLIES || mode == ChatActivity.MODE_WELCOME_MESSAGES) && mode != ChatActivity.MODE_PINNED && (fromCache || getUserConfig().isLocalMode() || DialogObject.isEncryptedDialog(dialogId))) {
             getMessagesStorage().getMessages(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, minDate, classGuid, load_type, mode, threadMessageId, loadIndex, processMessages, isTopic, loaderLogger);
         } else {
             final TLRPC.Chat chat = dialogId < 0 ? getChat(-dialogId): null;
@@ -12264,7 +12343,8 @@ public class MessagesController extends BaseController implements NotificationCe
             ImageLoader.saveMessagesThumbs(messagesRes.messages);
         }
         final boolean isInitialLoading = offset_date == 0 && max_id == 0;
-        final boolean reload;
+        final boolean localMode = getUserConfig().isLocalMode();
+        boolean reload;
         final LongSparseArray<TLRPC.User> usersDict = new LongSparseArray<>();
         final LongSparseArray<TLRPC.Chat> chatsDict = new LongSparseArray<>();
         for (int a = 0; a < messagesRes.users.size(); a++) {
@@ -12287,6 +12367,11 @@ public class MessagesController extends BaseController implements NotificationCe
             reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastSavedServerQueryTime.get(threadMessageId, 0L)) > 60 * 1000 || isCache);
         } else {
             reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastServerQueryTime.get(dialogId, 0L)) > 60 * 1000 || (isCache && isTopic));
+        }
+        if (localMode) {
+            // 本地 DB 结果即最终结果（含空结果）：禁止服务器续查，
+            // 否则空对话/定时消息的 loadIndex 永不完成、中央转圈不消失。
+            reload = false;
         }
         if (!DialogObject.isEncryptedDialog(dialogId) && isCache && reload) {
             if (mode == ChatActivity.MODE_SCHEDULED) {
@@ -12528,17 +12613,19 @@ public class MessagesController extends BaseController implements NotificationCe
                     if (!needProcess) {
                         getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoadWithoutProcess, classGuid, resCount, isCache, isEnd, last_message_id);
                     } else {
-                        getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, count, objects, isCache, finalFirst_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
+                        // 本地模式把本地结果报为最终结果（isCache=false）：
+                        // ChatActivity 据此清 loading/endReached，不再等服务器补齐。
+                        getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, count, objects, isCache && !localMode, finalFirst_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
                     }
                 }, classGuid, loaderLogger);
             } else {
-                getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, count, objects, isCache, first_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
+                getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, count, objects, isCache && !localMode, first_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
             }
 
-            if (!messagesToReload.isEmpty()) {
+            if (!localMode && !messagesToReload.isEmpty()) {
                 reloadMessages(messagesToReload, dialogId, mode);
             }
-            if (!webpagesToReload.isEmpty()) {
+            if (!localMode && !webpagesToReload.isEmpty()) {
                 reloadWebPages(dialogId, webpagesToReload, mode);
             }
 
@@ -12556,7 +12643,7 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void loadHintDialogs() {
-        if (!hintDialogs.isEmpty() || TextUtils.isEmpty(installReferer)) {
+        if (getUserConfig().isLocalMode() || !hintDialogs.isEmpty() || TextUtils.isEmpty(installReferer)) {
             return;
         }
         TLRPC.TL_help_getRecentMeUrls req = new TLRPC.TL_help_getRecentMeUrls();
@@ -12776,6 +12863,10 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void loadDialogs(final int folderId, int offset, int count, boolean fromCache, Runnable onEmptyCallback) {
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式：对话列表只读本地 DB，刷新/翻页都不等 getDialogs 回调。
+            fromCache = true;
+        }
         if (loadingDialogs.get(folderId) || resetingDialogs) {
             return;
         }
@@ -13636,7 +13727,11 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                     }
                     loadingDialogs.put(folderId, false);
-                    if (resetEnd) {
+                    if (getUserConfig().isLocalMode()) {
+                        // 本地列表已到末尾：清骨架占位行，不转服务器加载。
+                        dialogsEndReached.put(folderId, true);
+                        serverDialogsEndReached.put(folderId, true);
+                    } else if (resetEnd) {
                         dialogsEndReached.put(folderId, false);
                         serverDialogsEndReached.put(folderId, false);
                     } else if (dialogsLoadOffset[UserConfig.i_dialogsLoadOffsetId] == Integer.MAX_VALUE) {
@@ -14062,7 +14157,13 @@ public class MessagesController extends BaseController implements NotificationCe
 
                 if (loadType != DIALOGS_LOAD_TYPE_CHANNEL && loadType != DIALOGS_LOAD_TYPE_UNKNOWN) {
                     if (!migrate) {
-                        dialogsEndReached.put(folderId, (dialogsRes.dialogs.size() == 0 || dialogsRes.dialogs.size() != count) && loadType == 0);
+                        // 本地模式根因修复：cache 加载 loadType=1 使 endReached 恒 false，
+                        // DialogsAdapter 因此永久多一行 VIEW_TYPE_FLICKER 骨架；
+                        // 本地 DB 即全量，cache 结果就是末尾。
+                        dialogsEndReached.put(folderId, getUserConfig().isLocalMode() || (dialogsRes.dialogs.size() == 0 || dialogsRes.dialogs.size() != count) && loadType == 0);
+                        if (getUserConfig().isLocalMode()) {
+                            serverDialogsEndReached.put(folderId, true);
+                        }
                         if (archivedDialogsCount > 0 && archivedDialogsCount < 20 && folderId == 0) {
                             dialogsEndReached.put(1, true);
                             long[] dialogsLoadOffsetArchived = getUserConfig().getDialogLoadOffsets(folderId);
@@ -14088,7 +14189,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     migratingDialogs = false;
                     getNotificationCenter().postNotificationName(NotificationCenter.needReloadRecentDialogsSearch);
                 } else {
-                    if (!added && loadType == DIALOGS_LOAD_TYPE_CACHE && dialogsEndReached.get(folderId)) {
+                    if (!getUserConfig().isLocalMode() && !added && loadType == DIALOGS_LOAD_TYPE_CACHE && dialogsEndReached.get(folderId)) {
                         loadDialogs(folderId, 0, count, false);
                     }
                 }
@@ -14973,6 +15074,9 @@ public class MessagesController extends BaseController implements NotificationCe
             return;
         }
         getMessagesStorage().resetMentionsCount(dialogId, topicId, 0);
+        if (getUserConfig().isLocalMode()) {
+            return;
+        }
         TLRPC.TL_messages_readMentions req = new TLRPC.TL_messages_readMentions();
         req.peer = getInputPeer(dialogId);
         if (topicId != 0) {
@@ -15099,7 +15203,9 @@ public class MessagesController extends BaseController implements NotificationCe
             monoForumPeerId = 0;
         }
 
-        if (createReadTask) {
+        // 本地模式未读清零已在上方落本地（processPendingRead + 内存 unread_count），
+        // 不再建 read task 等 readHistory 网络确认。
+        if (createReadTask && !getUserConfig().isLocalMode()) {
             Utilities.stageQueue.postRunnable(() -> {
                 ReadTask currentReadTask;
                 if (threadId != 0) {
@@ -16534,6 +16640,11 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void loadCurrentState() {
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式无服务器状态可同步，本地 DB 即事实源。
+            updatingState = false;
+            return;
+        }
         if (updatingState) {
             return;
         }
@@ -17177,6 +17288,12 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void getDifference(int pts, int date, int qts, boolean slice) {
+        if (getUserConfig().isLocalMode()) {
+            // 本地模式不拉 difference、不注册推送，清 updating 标志防 UI 等待。
+            gettingDifference = false;
+            getConnectionsManager().setIsUpdating(false);
+            return;
+        }
         registerForPush(SharedConfig.pushType, SharedConfig.pushString);
         if (getMessagesStorage().getLastPtsValue() == 0) {
             loadCurrentState();
@@ -17612,7 +17729,8 @@ public class MessagesController extends BaseController implements NotificationCe
             dialogs.remove(dialogs.size() - 1);
         }
         getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
-        if (!DialogObject.isEncryptedDialog(dialogId)) {
+        // 本地模式置顶只写本地（下方 setDialogPinned），不建 pending task 等网络确认。
+        if (!DialogObject.isEncryptedDialog(dialogId) && !getUserConfig().isLocalMode()) {
             if (taskId != -1) {
                 TLRPC.TL_messages_toggleDialogPin req = new TLRPC.TL_messages_toggleDialogPin();
                 req.pinned = pin;
@@ -17655,6 +17773,13 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void loadPinnedDialogs(final int folderId, long newDialogId, ArrayList<Long> order) {
+        if (getUserConfig().isLocalMode()) {
+            // 置顶状态已随 dialogs cache 从本地 DB 读出（pinned/pinnedNum），
+            // 不再等 getPinnedDialogs 回调，loading 标志不残留。
+            loadingPinnedDialogs.delete(folderId);
+            getUserConfig().setPinnedDialogsLoaded(folderId, true);
+            return;
+        }
         if (loadingPinnedDialogs.indexOfKey(folderId) >= 0 || getUserConfig().isPinnedDialogsLoaded(folderId)) {
             return;
         }
