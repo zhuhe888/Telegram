@@ -91,7 +91,9 @@ public class PrivacyUsersActivity extends BaseFragment implements NotificationCe
     }
 
     public PrivacyUsersActivity loadBlocked() {
-        getMessagesController().getBlockedPeers(true);
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            getMessagesController().getBlockedPeers(true);
+        }
         return this;
     }
 
@@ -283,7 +285,10 @@ public class PrivacyUsersActivity extends BaseFragment implements NotificationCe
                 }
             });
 
-            if (getMessagesController().totalBlockedCount < 0) {
+            if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                getMessagesController().totalBlockedCount = getMessagesController().blockePeers.size();
+                emptyView.showTextView();
+            } else if (getMessagesController().totalBlockedCount < 0) {
                 emptyView.showProgress();
             } else {
                 emptyView.showTextView();
