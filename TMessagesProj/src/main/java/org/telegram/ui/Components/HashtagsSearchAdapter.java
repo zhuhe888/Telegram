@@ -7,6 +7,7 @@ import android.view.View;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.MessagesStorage;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.Theme;
@@ -87,6 +88,25 @@ public class HashtagsSearchAdapter extends UniversalAdapter {
         }
         final int id = ++searchId;
         if (hashtag == null) return;
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            loading = true;
+            update(true);
+            final String finalQuery = (cashtag[0] ? "$" : "#") + hashtag;
+            MessagesStorage.getInstance(currentAccount).searchLocalMessages(0, finalQuery, 0, 50, result -> {
+                if (id != searchId) return;
+                messages.clear();
+                for (TLRPC.Message msg : result) {
+                    MessageObject mo = new MessageObject(currentAccount, msg, false, true);
+                    mo.setQuery(finalQuery);
+                    messages.add(mo);
+                }
+                totalCount = messages.size();
+                endReached = true;
+                loading = false;
+                update(true);
+            });
+            return;
+        }
         loading = true;
         update(true);
         AndroidUtilities.runOnUIThread(searchRunnable = () -> {
