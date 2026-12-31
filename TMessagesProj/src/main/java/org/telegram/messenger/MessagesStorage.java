@@ -8186,6 +8186,46 @@ public class MessagesStorage extends BaseController {
         return ref.get();
     }
 
+    // 本地离线模式（phase2）：同步取某对话全部消息（按 mid 升序）。
+    // 改时间重排（mid 轮转）需要全量消息做置换；范式照 getMessage 的
+    // storageQueue + CountDownLatch 同步等待。仅本地模式调用。
+    public ArrayList<TLRPC.Message> getAllDialogMessages(long dialogId) {
+        CountDownLatch countDownLatch = new CountDownLatch(1);
+        ArrayList<TLRPC.Message> result = new ArrayList<>();
+        storageQueue.postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = database.queryFinalized("SELECT data FROM messages_v2 WHERE uid = " + dialogId + " AND mid > 0 ORDER BY mid ASC");
+                while (cursor.next()) {
+                    NativeByteBuffer data = cursor.byteBufferValue(0);
+                    if (data != null) {
+                        TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                        if (message != null) {
+                            message.readAttachPath(data, getUserConfig().clientUserId);
+                            result.add(message);
+                        }
+                        data.reuse();
+                    }
+                }
+                cursor.dispose();
+                cursor = null;
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                countDownLatch.countDown();
+            }
+        });
+        try {
+            countDownLatch.await();
+        } catch (Exception e) {
+            checkSQLException(e);
+        }
+        return result;
+    }
+
     private TLRPC.Message getMessageInternal(long dialogId, long msgId) {
         SQLiteCursor cursor = null;
         TLRPC.Message result = null;
