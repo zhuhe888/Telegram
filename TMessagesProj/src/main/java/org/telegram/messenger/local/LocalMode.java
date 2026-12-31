@@ -2022,6 +2022,19 @@ public class LocalMode {
         }
     }
 
+    // TLRPC.EmojiStatus 抽象类只有 until；document_id 在子类
+    // TL_emojiStatus（含 layer197 子类）/ TL_emojiStatusCollectible 上，
+    // TL_emojiStatusEmpty 等无此字段，统一经此取，取不到回 0。
+    private static long getEmojiStatusDocId(TLRPC.EmojiStatus status) {
+        if (status instanceof TLRPC.TL_emojiStatus) {
+            return ((TLRPC.TL_emojiStatus) status).document_id;
+        }
+        if (status instanceof TLRPC.TL_emojiStatusCollectible) {
+            return ((TLRPC.TL_emojiStatusCollectible) status).document_id;
+        }
+        return 0;
+    }
+
     public boolean setUserEmojiStatus(long userId, long docId) {
         try {
             MessagesController controller = MessagesController.getInstance(currentAccount);
@@ -2093,7 +2106,7 @@ public class LocalMode {
             saveIconRegistry();
             for (TLRPC.User user : MessagesController.getInstance(currentAccount).getUsers().values()) {
                 if (user != null && user.emoji_status != null
-                        && deleted.contains(user.emoji_status.document_id)) {
+                        && deleted.contains(getEmojiStatusDocId(user.emoji_status))) {
                     setUserEmojiStatus(user.id, 0);
                 }
             }
@@ -2357,8 +2370,7 @@ public class LocalMode {
         } catch (Exception ignored) {
         }
         TLRPC.User target = MessagesController.getInstance(currentAccount).getUser(targetUserId);
-        long currentDocId = target != null && target.emoji_status != null
-                ? target.emoji_status.document_id : 0;
+        long currentDocId = target != null ? getEmojiStatusDocId(target.emoji_status) : 0;
         Runnable[] showMenu = new Runnable[1];
         final int[] selectedMenu = {0};
         showMenu[0] = () -> {
