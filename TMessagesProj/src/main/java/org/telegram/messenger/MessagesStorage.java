@@ -8226,6 +8226,57 @@ public class MessagesStorage extends BaseController {
         return result;
     }
 
+    public interface LocalMessagesCallback {
+        void run(ArrayList<TLRPC.Message> messages);
+    }
+
+    // 本地模式（fix-history）：消息搜索读本地 DB。dialogId=0 表示全局搜索；
+    // maxId>0 时只取 mid<maxId（单对话搜索翻页）。文本在序列化 blob 内，
+    // 只能反序列化后按 message 文本过滤；结果按 date/mid 倒序，回调在 UI 线程。
+    public void searchLocalMessages(long dialogId, String query, int maxId, int limit, LocalMessagesCallback callback) {
+        storageQueue.postRunnable(() -> {
+            ArrayList<TLRPC.Message> result = new ArrayList<>();
+            SQLiteCursor cursor = null;
+            try {
+                String sql = "SELECT uid, data, mid, date FROM messages_v2 WHERE mid > 0";
+                if (dialogId != 0) {
+                    sql += " AND uid = " + dialogId;
+                }
+                if (maxId > 0) {
+                    sql += " AND mid < " + maxId;
+                }
+                sql += " ORDER BY date DESC, mid DESC";
+                cursor = database.queryFinalized(sql);
+                String needle = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+                while (cursor.next() && result.size() < limit) {
+                    NativeByteBuffer data = cursor.byteBufferValue(1);
+                    if (data != null) {
+                        TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                        if (message != null) {
+                            message.readAttachPath(data, getUserConfig().clientUserId);
+                            message.id = cursor.intValue(2);
+                            message.date = cursor.intValue(3);
+                            message.dialog_id = cursor.longValue(0);
+                            if (needle.isEmpty() || message.message != null && message.message.toLowerCase(Locale.ROOT).contains(needle)) {
+                                result.add(message);
+                            }
+                        }
+                        data.reuse();
+                    }
+                }
+                cursor.dispose();
+                cursor = null;
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+            AndroidUtilities.runOnUIThread(() -> callback.run(result));
+        });
+    }
+
     private TLRPC.Message getMessageInternal(long dialogId, long msgId) {
         SQLiteCursor cursor = null;
         TLRPC.Message result = null;
@@ -9477,7 +9528,55 @@ public class MessagesStorage extends BaseController {
             } else {
                 boolean withEphemeralMessages = false;
 
-                if (!DialogObject.isEncryptedDialog(dialogId)) {
+                if (getUserConfig().isLocalMode() && threadMessageId == 0 && !DialogObject.isEncryptedDialog(dialogId)) {
+                    // 本地模式（fix-history）：历史直查本地 messages_v2，
+                    // 绕开 holes/unread 锚点/queryFromServer 的服务器补齐语义——
+                    // 本地 DB 就是全量，查到什么就是什么，空结果也立即结束 loading。
+                    queryFromServer = false;
+                    unreadCountIsLocal = true;
+                    isEnd = true;
+                    cursor = database.queryFinalized("SELECT inbox_max, unread_count, date, unread_count_i FROM dialogs WHERE did = " + dialogId);
+                    if (cursor.next()) {
+                        min_unread_id = Math.max(1, cursor.intValue(0));
+                        count_unread = cursor.intValue(1);
+                        max_unread_date = cursor.intValue(2);
+                        mentions_unread = cursor.intValue(3);
+                        if (dialogId == currentUserId) {
+                            count_unread = 0;
+                        }
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                    cursor = database.queryFinalized("SELECT max(mid) FROM messages_v2 WHERE uid = " + dialogId + " AND mid > 0");
+                    if (cursor.next()) {
+                        last_message_id = cursor.intValue(0);
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                    int localCount = Math.max(count_query, 1);
+                    if (load_type == LOAD_FORWARD) {
+                        cursor = database.queryFinalized(String.format(Locale.US, messageSelect + " WHERE m.uid = %d AND m.date >= %d AND m.mid > %d ORDER BY m.date ASC, m.mid ASC LIMIT %d", dialogId, minDate, max_id, localCount));
+                    } else if (load_type == LOAD_AROUND_MESSAGE && max_id != 0) {
+                        messageMaxId = max_id_query = max_id;
+                        cursor = database.queryFinalized(String.format(Locale.US, "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.mid <= %d ORDER BY m.date DESC, m.mid DESC LIMIT %d) UNION " +
+                                "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.mid > %d ORDER BY m.date ASC, m.mid ASC LIMIT %d)", dialogId, max_id, localCount / 2 + 1, dialogId, max_id, localCount / 2 + 1));
+                    } else if (load_type == LOAD_AROUND_DATE && offset_date != 0) {
+                        cursor = database.queryFinalized(String.format(Locale.US, "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.date <= %d ORDER BY m.date DESC, m.mid DESC LIMIT %d) UNION " +
+                                "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.date > %d ORDER BY m.date ASC, m.mid ASC LIMIT %d)", dialogId, offset_date, localCount / 2 + 1, dialogId, offset_date, localCount / 2 + 1));
+                    } else if (load_type == LOAD_FROM_UNREAD && count_unread > 0 && min_unread_id > 0) {
+                        // 围绕首条未读取一屏，未读分隔线位置与原生一致。
+                        messageMaxId = max_id_query = min_unread_id;
+                        cursor = database.queryFinalized(String.format(Locale.US, "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.mid <= %d ORDER BY m.date DESC, m.mid DESC LIMIT %d) UNION " +
+                                "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.mid > %d ORDER BY m.date ASC, m.mid ASC LIMIT %d)", dialogId, min_unread_id, localCount / 2 + 1, dialogId, min_unread_id, localCount / 2 + 1));
+                    } else if (max_id != 0) {
+                        // 上拉翻页：取 max_id 之前的一页。
+                        cursor = database.queryFinalized(String.format(Locale.US, messageSelect + " WHERE m.uid = %d AND m.mid < %d ORDER BY m.date DESC, m.mid DESC LIMIT %d", dialogId, max_id, localCount));
+                    } else if (minDate != 0) {
+                        cursor = database.queryFinalized(String.format(Locale.US, messageSelect + " WHERE m.uid = %d AND m.date <= %d ORDER BY m.date DESC, m.mid DESC LIMIT %d", dialogId, minDate, localCount));
+                    } else {
+                        cursor = database.queryFinalized(String.format(Locale.US, messageSelect + " WHERE m.uid = %d ORDER BY m.date DESC, m.mid DESC LIMIT %d", dialogId, localCount));
+                    }
+                } else if (!DialogObject.isEncryptedDialog(dialogId)) {
                     if (load_type == LOAD_AROUND_MESSAGE && minDate == 0) {
                         if (threadMessageId == 0) {
                             cursor = database.queryFinalized("SELECT inbox_max, unread_count, date, unread_count_i FROM dialogs WHERE did = " + dialogId);
@@ -10210,14 +10309,14 @@ public class MessagesStorage extends BaseController {
                         }
                     }
 
-                    if ((load_type == 3 || load_type == 4 || load_type == 2 && queryFromServer && !unreadCountIsLocal) && !res.messages.isEmpty()) {
+                    if (!getUserConfig().isLocalMode() && (load_type == 3 || load_type == 4 || load_type == 2 && queryFromServer && !unreadCountIsLocal) && !res.messages.isEmpty()) {
                         if (!(minId <= max_id_query && maxId >= max_id_query)) {
                             usersToLoad.clear();
                             chatsToLoad.clear();
                             res.messages.clear();
                         }
                     }
-                    if ((load_type == 4 || load_type == 3) && res.messages.size() == 1) {
+                    if (!getUserConfig().isLocalMode() && (load_type == 4 || load_type == 3) && res.messages.size() == 1) {
                         res.messages.clear();
                     }
                 }
