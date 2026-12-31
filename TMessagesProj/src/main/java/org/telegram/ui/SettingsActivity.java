@@ -874,7 +874,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
             if (localMode.isDebugRowVisible()) {
                 items.add(UItem.asSwitchNoIcon(9901, "调试模式").setChecked(localMode.isDebugEnabled()));
                 if (localMode.isDebugEnabled()) {
-                    items.add(SettingCell.Factory.of(9902, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_account, "修改我的资料"));
+                    items.add(SettingCell.Factory.of(9902, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_account, "更改我的资料"));
                     items.add(SettingCell.Factory.of(9903, IconBackgroundColors.BLUE.top, IconBackgroundColors.BLUE.bottom, R.drawable.settings_account, "状态图标"));
                 }
             }
@@ -999,8 +999,20 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 localMode.showBannedDialog(this);
                 return;
             }
-            if (item.id == 9902) {
-                localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                if (item.id == 9902) {
+                    if (localMode.isDebugEnabled()) {
+                        localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                            if (listView != null && listView.adapter != null) {
+                                listView.adapter.update(true);
+                            }
+                        });
+                    }
+                    return;
+                }
+                if (item.id == 1 && localMode.isDebugEnabled()) {
+                    // fix-phase2bugs：账户行调试开改道本地表单；正常模式
+                    // 不拦截，交给三期封禁弹窗。
+                    localMode.showEditUserDialog(this, localMode.selfId(), () -> {
                     if (listView != null && listView.adapter != null) {
                         listView.adapter.update(true);
                     }
