@@ -3558,9 +3558,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                         builder.setMessage(LocaleController.getString(R.string.FilterDeleteAlert));
                         builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
                         builder.setPositiveButton(LocaleController.getString(R.string.Delete), (dialog2, which2) -> {
-                            TLRPC.TL_messages_updateDialogFilter req = new TLRPC.TL_messages_updateDialogFilter();
-                            req.id = dialogFilter.id;
-                            getConnectionsManager().sendRequest(req, null);
+                            if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                                TLRPC.TL_messages_updateDialogFilter req = new TLRPC.TL_messages_updateDialogFilter();
+                                req.id = dialogFilter.id;
+                                getConnectionsManager().sendRequest(req, null);
+                            }
                             getMessagesController().removeFilter(dialogFilter);
                             getMessagesStorage().deleteDialogFilter(dialogFilter);
                         });
@@ -13233,6 +13235,16 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     private Bulletin uploadingAvatarBulletin;
 
     public void openSetAvatar() {
+        if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+            return;
+        }
+        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+            org.telegram.messenger.local.LocalMode localMode =
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+            localMode.showEditUserDialog(this, localMode.selfId(), () -> {});
+            return;
+        }
         try {
             ((RLottieDrawable) ((AvatarDrawable) dialogsHintCell.imageView.getImageReceiver().getStaticThumb()).getCustomIcon()).restart(true);
         } catch (Exception e) {}
