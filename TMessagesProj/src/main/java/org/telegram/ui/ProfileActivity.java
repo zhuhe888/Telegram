@@ -2127,8 +2127,40 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 flagSecure.invalidate();
             }
             TLRPC.User user = getMessagesController().getUser(userId);
+            if (user == null && userId == getUserConfig().getClientUserId()) {
+                // 本地模式（fix-profile）：重启后 dialogs 异步加载完成前，
+                // self 可能还没进 MessagesController.users 内存表（ensureSeeded
+                // 重启分支不 putUser，只有 getDialogs 的 usersToLoad 带 self）。
+                // 此时点「个人资料」页签，旧代码 return false，但页签容器
+                // ViewPagerActivity.bindView 忽略返回值、照样 performCreateView，
+                // sharedMediaPreloader 等未初始化字段在 createView 里 NPE 闪退
+                // （间歇性：等列表加载完再点就没事）。self 本体就在
+                // UserConfig.currentUser 里，直接补进内存表走正常路径。
+                user = getUserConfig().getCurrentUser();
+                if (user != null) {
+                    getMessagesController().putUser(user, true);
+                }
+            }
             if (user == null) {
                 return false;
+            }
+            if (getUserConfig().isLocalMode() && UserObject.isUserSelf(user)) {
+                // 本地 self 字段完整性兜底：老数据/改资料清空后 photo/status
+                // 可能为 null，资料页多处直接解引用（onResume、updateProfileData）。
+                if (user.photo == null) {
+                    user.photo = new TLRPC.TL_userProfilePhotoEmpty();
+                }
+                if (user.status == null) {
+                    TLRPC.TL_userStatusOnline status = new TLRPC.TL_userStatusOnline();
+                    status.expires = Integer.MAX_VALUE;
+                    user.status = status;
+                }
+                if (user.first_name == null) {
+                    user.first_name = "";
+                }
+                if (user.last_name == null) {
+                    user.last_name = "";
+                }
             }
 
             getNotificationCenter().addWeakObserver(this, NotificationCenter.contactsDidLoad);
@@ -3672,6 +3704,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             initialTab = SharedMediaLayout.TAB_GROUPUSERS;
         }
         createHeaderBar(context);
+        if (sharedMediaPreloader == null) {
+            // fix-profile：onFragmentCreate 提前 return 时 preloader 未建，
+            // SharedMediaLayout 构造里 preloader.getLastMediaCount() 必 NPE。
+            sharedMediaPreloader = new SharedMediaLayout.SharedMediaPreloader(this);
+            sharedMediaPreloader.addDelegate(this);
+        }
         sharedMediaLayout = new SharedMediaLayout(context, did, sharedMediaPreloader, userInfo != null ? userInfo.common_chats_count : 0, sortedUsers, chatInfo, userInfo, initialTab, initialStoryAlbum, this, this, SharedMediaLayout.VIEW_TYPE_PROFILE_ACTIVITY, resourcesProvider, getBaseSimpleGlass().factory) {
             @Override
             protected int processColor(int color) {
@@ -7014,7 +7052,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         TLRPC.Photo carouselPhoto = avatarsViewPager != null ? avatarsViewPager.getPhoto(carouselPosition) : null;
         if (userId != 0) {
             TLRPC.User user = getMessagesController().getUser(userId);
-            if (user.photo != null && user.photo.photo_big != null) {
+            if (user != null && user.photo != null && user.photo.photo_big != null) {
                 PhotoViewer.getInstance().setParentActivity(ProfileActivity.this);
                 if (user.photo.dc_id != 0) {
                     user.photo.photo_big.dc_id = user.photo.dc_id;
@@ -7043,7 +7081,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             }
         } else if (chatId != 0) {
             TLRPC.Chat chat = getMessagesController().getChat(chatId);
-            if (chat.photo != null && chat.photo.photo_big != null) {
+            if (chat != null && chat.photo != null && chat.photo.photo_big != null) {
                 PhotoViewer.getInstance().setParentActivity(ProfileActivity.this);
                 if (chat.photo.dc_id != 0) {
                     chat.photo.photo_big.dc_id = chat.photo.dc_id;
@@ -9511,6 +9549,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             final long uid = (Long) args[0];
             if (uid == userId) {
                 userInfo = (TLRPC.UserFull) args[1];
+                if (userInfo == null) {
+                    // fix-profile：本地合成 UserFull 就绪前/异常时 args 可能为
+                    // null，下面 ratingView/storyView 直接解引用会闪退。
+                    return;
+                }
                 if (ratingView != null) {
                     ratingView.set(userInfo.stars_rating);
                 }
@@ -9845,7 +9888,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             firstLayout = true;
             listAdapter.notifyDataSetChanged();
         }
-        if (!parentLayout.isInPreviewMode() && blurredView != null && blurredView.getVisibility() == View.VISIBLE) {
+        if (parentLayout != null && !parentLayout.isInPreviewMode() && blurredView != null && blurredView.getVisibility() == View.VISIBLE) {
             blurredView.setVisibility(View.GONE);
             blurredView.setBackground(null);
         }
@@ -9864,14 +9907,20 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             final TLRPC.User user = getMessagesController().getUser(userId);
             if (user != null && user.photo == null) {
                 if (extraHeight >= getHeaderExtraHeight()) {
-                    expandAnimator.cancel();
+                    if (expandAnimator != null) {
+                        expandAnimator.cancel();
+                    }
                     expandAnimatorValues[0] = 1f;
                     expandAnimatorValues[1] = 0f;
                     setAvatarExpandProgress(1f);
-                    avatarsViewPager.setVisibility(View.GONE);
+                    if (avatarsViewPager != null) {
+                        avatarsViewPager.setVisibility(View.GONE);
+                    }
                     extraHeight = getHeaderExtraHeight();
                     allowPullingDown = false;
-                    layoutManager.scrollToPositionWithOffset(0, getHeaderExtraHeight() - listView.getPaddingTop());
+                    if (layoutManager != null && listView != null) {
+                        layoutManager.scrollToPositionWithOffset(0, getHeaderExtraHeight() - listView.getPaddingTop());
+                    }
                 }
             }
         }
@@ -9928,7 +9977,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
 
     @Override
     public boolean canBeginSlide() {
-        if (!sharedMediaLayout.isSwipeBackEnabled()) {
+        if (sharedMediaLayout != null && !sharedMediaLayout.isSwipeBackEnabled()) {
             return false;
         }
         return super.canBeginSlide();
@@ -11717,14 +11766,14 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     vectorAvatarThumbDrawable = new VectorAvatarThumbDrawable(vectorAvatar, user.premium, VectorAvatarThumbDrawable.TYPE_PROFILE);
                 }
             }
-            final ImageLocation videoLocation = avatarsViewPager.getCurrentVideoLocation(thumbLocation, imageLocation);
-            if (avatar == null) {
+            final ImageLocation videoLocation = avatarsViewPager != null ? avatarsViewPager.getCurrentVideoLocation(thumbLocation, imageLocation) : null;
+            if (avatar == null && avatarsViewPager != null) {
                 avatarsViewPager.initIfEmpty(vectorAvatarThumbDrawable, imageLocation, thumbLocation, reload);
             }
             if (avatarBig == null) {
                 if (vectorAvatar != null) {
                     avatarImage.setImageDrawable(vectorAvatarThumbDrawable);
-                } else if (videoThumbLocation != null && !user.photo.personal) {
+                } else if (videoThumbLocation != null && user.photo != null && !user.photo.personal) {
                     avatarImage.getImageReceiver().setVideoThumbIsSame(true);
                     avatarImage.setImage(videoThumbLocation, "avatar", imageLocation, "50_50", thumbLocation, "50_50", avatarDrawable, user);
                 } else {
@@ -16802,6 +16851,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     private int lastStoriesSelectedCount;
     private boolean lastStoriesIsInAlbum;
     private void checkStoriesButtonText(int count, boolean animated) {
+        if (sharedMediaLayout == null || bottomButton == null || bottomButton.length == 0 || bottomButton[0] == null) {
+            return;
+        }
         final boolean inAlbum = SharedMediaLayout.isStoryAlbumPageType(sharedMediaLayout.getClosestTab());
         if (count == lastStoriesSelectedCount && inAlbum == lastStoriesIsInAlbum) {
             return;
