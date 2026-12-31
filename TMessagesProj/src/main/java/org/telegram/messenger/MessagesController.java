@@ -7880,31 +7880,31 @@ public class MessagesController extends BaseController implements NotificationCe
         if (loadingFullChats.contains(chatId) || !force && loaded) {
             return;
         }
-        if (getUserConfig().isLocalMode()) {
-            // 本地模式：群资料读本地 ChatFull（建群时已落盘），缺失才合成空壳；
-            // 不等 getFullChat 回调，loading 标志不残留。
-            TLRPC.ChatFull chatFull = fullChats.get(chatId);
-            if (chatFull == null) {
-                TLRPC.TL_chatFull localFull = new TLRPC.TL_chatFull();
-                localFull.id = chatId;
-                localFull.about = "";
-                TLRPC.TL_chatParticipants participants = new TLRPC.TL_chatParticipants();
-                participants.chat_id = chatId;
-                participants.version = 1;
-                localFull.participants = participants;
-                localFull.notify_settings = new TLRPC.TL_peerNotifySettings();
-                TLRPC.Chat chat = getChat(chatId);
-                localFull.participants_count = chat != null ? chat.participants_count : 0;
-                chatFull = localFull;
-                fullChats.put(chatId, chatFull);
-                getMessagesStorage().updateChatInfo(chatFull, false);
+            if (getUserConfig().isLocalMode()) {
+                // fix-phase2bugs：本地群资料必须先读 DB 已落盘 ChatFull。
+                // 旧版内存未命中就合成空成员并 updateChatInfo 覆盖 DB，
+                // 种子群/新建群/加人后的成员被清，群页空白或不可用。
+                TLRPC.ChatFull chatFull = fullChats.get(chatId);
+                boolean emptyParticipants = chatFull != null
+                        && (chatFull.participants == null || chatFull.participants.participants.isEmpty());
+                if (chatFull != null && !emptyParticipants) {
+                    loadingFullChats.remove(chatId);
+                    loadedFullChats.put(chatId, System.currentTimeMillis());
+                    TLRPC.ChatFull finalChatFull = chatFull;
+                    AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.chatInfoDidLoad, finalChatFull, classGuid, false, true));
+                    return;
+                }
+                if (emptyParticipants) {
+                    fullChats.remove(chatId);
+                }
+                loadingFullChats.add(chatId);
+                loadedFullChats.put(chatId, System.currentTimeMillis());
+                // loadChatInfo 在 storage 队列读 DB 并经 processChatInfo
+                // put 进 fullChats + 发 chatInfoDidLoad；DB 无记录时 info=null，
+                // processChatInfo 只发 pinned 通知，不合成空壳覆盖。
+                getMessagesStorage().loadChatInfo(chatId, false, null, true, false);
+                return;
             }
-            loadingFullChats.remove(chatId);
-            loadedFullChats.put(chatId, System.currentTimeMillis());
-            TLRPC.ChatFull finalChatFull = chatFull;
-            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.chatInfoDidLoad, finalChatFull, classGuid, false, true));
-            return;
-        }
         loadingFullChats.add(chatId);
         TLObject request;
         long dialogId = -chatId;
@@ -10823,9 +10823,15 @@ public class MessagesController extends BaseController implements NotificationCe
         getTranslateController().updateDialogFull(-chatFull.id);
     }
 
-    public void processChatInfo(long chatId, TLRPC.ChatFull info, ArrayList<TLRPC.User> usersArr, ArrayList<TLRPC.Chat> chatsArr, boolean fromCache, boolean force, boolean byChannelUsers, ArrayList<Integer> pinnedMessages, HashMap<Integer, MessageObject> pinnedMessagesMap, int totalPinnedCount, boolean pinnedEndReached) {
-        AndroidUtilities.runOnUIThread(() -> {
-            if (fromCache && chatId > 0 && !byChannelUsers) {
+        public void processChatInfo(long chatId, TLRPC.ChatFull info, ArrayList<TLRPC.User> usersArr, ArrayList<TLRPC.Chat> chatsArr, boolean fromCache, boolean force, boolean byChannelUsers, ArrayList<Integer> pinnedMessages, HashMap<Integer, MessageObject> pinnedMessagesMap, int totalPinnedCount, boolean pinnedEndReached) {
+            AndroidUtilities.runOnUIThread(() -> {
+                if (getUserConfig().isLocalMode()) {
+                    loadingFullChats.remove(chatId);
+                    if (info != null && info.participants != null && !info.participants.participants.isEmpty()) {
+                        info.participants_count = info.participants.participants.size();
+                    }
+                }
+                if (fromCache && chatId > 0 && !byChannelUsers) {
                 long lastLoadedTime = loadedFullChats.get(chatId, 0);
                 if (System.currentTimeMillis() - lastLoadedTime > 60 * 1000) {
                     loadFullChat(chatId, 0, force);
@@ -13977,9 +13983,14 @@ public class MessagesController extends BaseController implements NotificationCe
             }
 
             TLRPC.Message lastMessageFinal = lastMessage;
-            AndroidUtilities.runOnUIThread(() -> {
-                if (lastMessageFinal != null) {
-                    dialogsLoadedTillDate = Math.min(dialogsLoadedTillDate, lastMessageFinal.date);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (getUserConfig().isLocalMode()) {
+                        // fix-phase2bugs：本地全量在 DB，禁止 tillDate 过滤。
+                        // 某批只含新建对话时 tillDate 被抬到近期，种子旧对话
+                        // 会在 sortDialogs 被 continue 掉，只剩新建的。
+                        dialogsLoadedTillDate = Integer.MIN_VALUE;
+                    } else if (lastMessageFinal != null) {
+                        dialogsLoadedTillDate = Math.min(dialogsLoadedTillDate, lastMessageFinal.date);
                 } else {
                     dialogsLoadedTillDate = Integer.MIN_VALUE;
                 }
@@ -16055,10 +16066,26 @@ public class MessagesController extends BaseController implements NotificationCe
             if (processInvitedUsers != null) {
                 processInvitedUsers.run(null);
             }
-            return;
-        }
+                return;
+            }
+            if (getUserConfig().isLocalMode()) {
+                // fix-phase2bugs：本地加人直接落盘，不发网络请求等回调。
+                boolean ok = org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .addUserToLocalGroup(chatId, user);
+                if (ok) {
+                    if (processInvitedUsers != null) {
+                        processInvitedUsers.run(null);
+                    }
+                    if (onFinishRunnable != null) {
+                        onFinishRunnable.run();
+                    }
+                } else if (onError != null) {
+                    onError.run(null);
+                }
+                return;
+            }
 
-        TLObject request;
+            TLObject request;
 
         final TLRPC.Chat chat = getChat(chatId); final boolean isChannel = ChatObject.isChannel(chat);
         final boolean isMegagroup = isChannel && chat.megagroup;
@@ -22928,8 +22955,8 @@ public class MessagesController extends BaseController implements NotificationCe
                             maxDate = message.messageOwner.date;
                         }
                     }
-                    if (maxDate > Integer.MIN_VALUE) {
-                        if (maxDate < dialogsLoadedTillDate) {
+                        if (maxDate > Integer.MIN_VALUE) {
+                            if (!getUserConfig().isLocalMode() && maxDate < dialogsLoadedTillDate) {
                             continue;
                         }
                     }
