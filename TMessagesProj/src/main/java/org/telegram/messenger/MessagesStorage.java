@@ -9365,7 +9365,9 @@ public class MessagesStorage extends BaseController {
                         message.send_state = cursor.intValue(1);
                         message.id = cursor.intValue(2);
                         if (message.id > 0 && message.send_state != 0 && message.send_state != 3) {
-                            message.send_state = 0;
+                            // phase3：本地正常模式失败态重启保留；15 秒内杀进程的
+                            // 发送中(1)直接转失败(2)，不永久卡发送中。
+                            message.send_state = getUserConfig().isLocalMode() ? 2 : 0;
                         }
                         if (dialogId == currentUserId) {
                             message.out = true;
