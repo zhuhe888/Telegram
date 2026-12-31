@@ -1714,6 +1714,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public boolean retrySendMessage(MessageObject messageObject, boolean unsent, long payStars) {
+        // impl3 §2.4：本地失败/卡住消息重发本地处理（含冷启动 unsent 重放）。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            return LocalMode.getInstance(currentAccount).retryLocalMessage(messageObject);
+        }
         if (messageObject.getId() >= 0) {
             if (messageObject.isEditing()) {
                 editMessage(messageObject, null, null, null, null, null, null, true, messageObject.hasMediaSpoilers(), messageObject);
@@ -2023,6 +2027,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (user == null || messageId == 0 || user.id == getUserConfig().getClientUserId()) {
             return;
         }
+        // impl3：截图通知本地落盘，不造负 id 卡发送中。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).addLocalScreenshotMessage(user.id, messageId);
+            return;
+        }
 
         TLRPC.TL_messages_sendScreenshotNotification req = new TLRPC.TL_messages_sendScreenshotNotification();
         req.peer = new TLRPC.TL_inputPeerUser();
@@ -2246,6 +2255,13 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         MessageSuggestionParams suggestionParams
     ) {
         if (messages == null || messages.isEmpty()) {
+            return 0;
+        }
+        // impl3 B-01：转发本地落盘（正 id/双勾或正常模式 15 秒失败），
+        // 不走原生负 id 发送中 + forwardMessages 请求丢弃的卡死链。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).forwardLocalMessages(
+                    messages, peer, forwardFromMyName, hideCaption, scheduleDate, replyToTopMsg);
             return 0;
         }
         int sendResult = 0;
@@ -3060,6 +3076,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null) {
             return;
         }
+        // impl3 B-02：原生媒体编辑/投票加选项本地落盘，清 EDITING 态。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).editLocalMessageNative(
+                    messageObject, pollToAddOptionMessageObject, photo, document, path, hasMediaSpoilers);
+            return;
+        }
         if (params == null) {
             params = new HashMap<>();
         }
@@ -3590,6 +3612,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public int editMessage(MessageObject messageObject, String message, boolean searchLinks, final BaseFragment fragment, ArrayList<TLRPC.MessageEntity> entities, int scheduleDate, int scheduleRepeatPeriod) {
+        // impl3 B-02：原生文本编辑本地落盘（fragment 为空也照改，不等回调）。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).editLocalMessageTextNative(
+                    messageObject, message, entities, scheduleDate);
+            return 0;
+        }
         if (fragment == null || fragment.getParentActivity() == null) {
             return 0;
         }
@@ -3639,6 +3667,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
     public int editRichMessage(MessageObject messageObject, TL_iv.RichMessage rich, ArrayList<TLRPC.InputUser> users, final BaseFragment fragment, boolean onlyCheckbox) {
         if (messageObject == null || rich == null || messageObject.messageOwner == null) {
+            return 0;
+        }
+        // impl3 B-02：富文本编辑本地落盘，不置 EDITING 态等回调。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).editLocalRichMessage(messageObject, rich);
             return 0;
         }
         if (messageObject.isEditing() && messageObject.messageOwner.reqId != 0) {
@@ -3738,6 +3771,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null) {
             return;
         }
+        // impl3：删除投票选项本地落盘。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).deleteLocalPollOption(messageObject, option);
+            return;
+        }
 
         final TLRPC.MessageMedia m = MessageObject.getMedia(messageObject);
         if (!(m instanceof TLRPC.TL_messageMediaPoll)) {
@@ -3787,6 +3825,13 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             inputPollAnswer.text.text = message[0].toString();
         }
 
+        // impl3：本地加投票选项统一走 editMessage 本地落盘；相册附件本地
+        // 只落选项文字（prepareSendingMedia 上传链本地不可达，避免卡住）。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()
+                && attachedMedia instanceof PollAttachedMediaGallery) {
+            editMessage(messageObject, inputPollAnswer, null, null, null, null, null, null, false, false, null);
+            return;
+        }
         if (attachedMedia instanceof PollAttachedMediaGallery) {
             PollAttachedMediaGallery pollAttachedMediaGallery = (PollAttachedMediaGallery) attachedMedia;
             ArrayList<SendingMediaInfo> infos = new ArrayList<>(1);
@@ -3831,6 +3876,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null || button == null) {
             return;
         }
+        // impl3：机器人键盘位置本地无应答方，不入 waiting 表（按钮不卡发送中）。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            return;
+        }
         final String key = messageObject.getDialogId() + "_" + messageObject.getId() + "_" + Utilities.bytesToHex(button.getData()) + "_" + (TLKeyboardHelper.isType(button, TL_keyboard.TL_inlineButtonTypeGame.class) ? "1" : "0");
         waitingForLocation.put(key, messageObject);
         locationProvider.start();
@@ -3845,6 +3894,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void sendNotificationCallback(long dialogId, int msgId, byte[] data) {
+        // impl3：本地不入 waitingForCallback（按钮不转圈），只保留已读标记。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            getMessagesController().markDialogAsRead(dialogId, msgId, msgId, 0, false, 0, 0, true, 0);
+            return;
+        }
         AndroidUtilities.runOnUIThread(() -> {
             final String key = dialogId + "_" + msgId + "_" + Utilities.bytesToHex(data) + "_" + 0;
             waitingForCallback.put(key, true);
@@ -3913,6 +3967,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null) {
             return 0;
         }
+        // impl3：投票本地落盘，不入 waitingForVote（选项不转圈），finish 照跑。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).voteLocal(messageObject, answers);
+            if (finishRunnable != null) {
+                AndroidUtilities.runOnUIThread(finishRunnable);
+            }
+            return 0;
+        }
         final String key = "poll_" + messageObject.getPollId();
         if (waitingForCallback.containsKey(key)) {
             return 0;
@@ -3954,6 +4016,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
     public int toggleTodo(final long send_as, final MessageObject messageObject, final TLRPC.TodoItem task, final boolean enabled, final Runnable finishRunnable) {
         if (messageObject == null) {
+            return 0;
+        }
+        // impl3：待办勾选本地落盘，不入 waitingForTodoUpdate，finish 照跑。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            LocalMode.getInstance(currentAccount).toggleTodoLocal(send_as, messageObject, task, enabled);
+            if (finishRunnable != null) {
+                AndroidUtilities.runOnUIThread(finishRunnable);
+            }
             return 0;
         }
         int hash = Objects.hash(messageObject.getDialogId(), messageObject.getId(), task.id);
@@ -4003,6 +4073,31 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null || parentFragment == null) {
             return;
         }
+        // impl3 B-04：表情回应本地落盘（计数+chosen），callback 照跑，重启不丢。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            if (addToRecent && addedReaction != null) {
+                MediaDataController.getInstance(currentAccount).recentReactions.add(0, ReactionsUtils.toTLReaction(addedReaction));
+            }
+            ArrayList<TLRPC.Reaction> reactions = new ArrayList<>();
+            if (visibleReactions != null) {
+                for (ReactionsLayoutInBubble.VisibleReaction visibleReaction : visibleReactions) {
+                    if (visibleReaction.documentId != 0) {
+                        TLRPC.TL_reactionCustomEmoji reaction = new TLRPC.TL_reactionCustomEmoji();
+                        reaction.document_id = visibleReaction.documentId;
+                        reactions.add(reaction);
+                    } else if (visibleReaction.emojicon != null) {
+                        TLRPC.TL_reactionEmoji reaction = new TLRPC.TL_reactionEmoji();
+                        reaction.emoticon = visibleReaction.emojicon;
+                        reactions.add(reaction);
+                    }
+                }
+            }
+            LocalMode.getInstance(currentAccount).applyLocalReactions(messageObject, reactions);
+            if (callback != null) {
+                AndroidUtilities.runOnUIThread(callback);
+            }
+            return;
+        }
         TLRPC.TL_messages_sendReaction req = new TLRPC.TL_messages_sendReaction();
         if (messageObject.messageOwner.isThreadMessage && messageObject.messageOwner.fwd_from != null) {
             req.peer = getMessagesController().getInputPeer(messageObject.getFromChatId());
@@ -4046,6 +4141,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void requestUrlAuth(String url, ChatActivity parentFragment, boolean ask) {
+        // impl3：本地直接走原生失败路径的打开链接确认，不等授权回调。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            AlertsCreator.showOpenUrlAlert(parentFragment, url, false, ask);
+            return;
+        }
         final TLRPC.TL_messages_requestUrlAuth req = new TLRPC.TL_messages_requestUrlAuth();
         req.url = url;
         req.flags |= 4;
@@ -4070,6 +4170,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
     public void sendCallback(final boolean cache, final MessageObject messageObject, final TL_keyboard.KeyboardButtonProto button, TLRPC.InputCheckPasswordSRP srp, TwoStepVerificationActivity passwordFragment, final ChatActivity parentFragment) {
         if (messageObject == null || button == null || parentFragment == null) {
+            return;
+        }
+        // impl3：机器人按钮本地提示收尾，不入 waitingForCallback（不转圈）。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            if (passwordFragment != null) {
+                passwordFragment.needHideProgress();
+            }
+            LocalMode.getInstance(currentAccount).showLocalUnavailable(parentFragment);
             return;
         }
         final boolean cacheFinal;
@@ -4389,6 +4497,15 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (peer == null || game == null) {
             return;
         }
+        // impl3：游戏本地落盘静态卡，不建 pending task（重启不重放卡住）。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            if (taskId != 0) {
+                getMessagesStorage().removePendingTask(taskId);
+            }
+            LocalMode.getInstance(currentAccount)
+                    .sendLocalGameMessage(DialogObject.getPeerDialogId(peer), game);
+            return;
+        }
         TLRPC.TL_messages_sendMedia request = new TLRPC.TL_messages_sendMedia();
         request.peer = peer;
         if (request.peer instanceof TLRPC.TL_inputPeerChannel) {
@@ -4441,16 +4558,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
     public void sendMessage(SendMessageParams sendMessageParams) {
         if (UserConfig.getInstance(currentAccount).isLocalMode()) {
-            // 本地离线模式（§5.3）：纯文本转 LocalMode 本地落盘；
-            // 非纯文本（媒体/文件/投票等）第一期直接吞掉，不走原发送链
-            // （原链会造负 id 发送中消息并试图联网，本地模式两者皆禁）。
-            if (LocalMode.isPlainTextMessage(sendMessageParams)) {
-                LocalMode.getInstance(currentAccount).sendLocalTextMessage(sendMessageParams);
-            } else if (sendMessageParams.photo != null || sendMessageParams.document != null
-                    || sendMessageParams.location != null) {
-                // phase3：图片/相册/文件/语音/贴纸本地落盘。
-                LocalMode.getInstance(currentAccount).sendLocalMediaMessage(sendMessageParams);
-            }
+            // impl3：全部载荷本地分发（文本/骰子/媒体/联系人/投票/待办/
+            // 游戏/发票/网页预览/富文本/重发），未识别载荷兜底提示不静默吞。
+            // 原链会造负 id 发送中消息并试图联网，本地模式两者皆禁。
+            LocalMode.getInstance(currentAccount).handleLocalSend(sendMessageParams);
             return;
         }
         final SendMessageChatArguments sendMessageChatArguments = sendMessageParams.sendMessageChatArguments != null ?
