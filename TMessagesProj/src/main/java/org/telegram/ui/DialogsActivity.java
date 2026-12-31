@@ -4680,8 +4680,12 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         contentView.addView(floatingButton3, FragmentFloatingButton.createDefaultLayoutParams());
         floatingButton3.setOnClickListener(v -> {
             if (UserConfig.getInstance(currentAccount).isLocalMode()) {
-                // 本地离线模式（§5.1）：FAB 改弹三项菜单，不走联系人选择器原逻辑。
-                showLocalCreateMenu();
+                // 本地离线模式：FAB 改弹本地菜单，不走联系人选择器原逻辑。
+                // phase2：添加私聊/群聊框是调试模式功能，调试关时入口不出现
+                // （正常模式无任何添加入口；封禁弹窗属三期）。
+                if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                    showLocalCreateMenu();
+                }
                 return;
             }
             if (parentLayout != null && parentLayout.isInPreviewMode()) {
@@ -13406,71 +13410,94 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 .show();
     }
 
-    // 「新建联系人」小表单（§5.1）：名字 + 会员开关，不新建 Activity。
-    // 状态图标第一期不放（§6.3：仅已缓存 document 可选，属第五步）。
+    // 「新建联系人」表单（phase2 调试模式）：名字/用户名/手机号/会员/头像，
+    // 建时当场设；添加后立刻进列表（ensureDialog 内存+库双同步，一期路径）。
+    private android.net.Uri localNewContactAvatarUri;
+
     private void showLocalNewContactDialog() {
         Context context = getParentActivity();
         if (context == null) {
             return;
         }
+        localNewContactAvatarUri = null;
         LinearLayout layout = new LinearLayout(context);
         layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        layout.setPadding(pad, pad / 2, pad, 0);
         final EditText nameEdit = new EditText(context);
         nameEdit.setHint("名字");
         layout.addView(nameEdit);
+        final EditText usernameEdit = new EditText(context);
+        usernameEdit.setHint("用户名（可空）");
+        layout.addView(usernameEdit);
+        final EditText phoneEdit = new EditText(context);
+        phoneEdit.setHint("手机号（可空）");
+        phoneEdit.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        layout.addView(phoneEdit);
         final CheckBox premiumCheck = new CheckBox(context);
         premiumCheck.setText("会员（Premium 星标）");
         layout.addView(premiumCheck);
-        new android.app.AlertDialog.Builder(context)
+        final android.widget.Button avatarButton = new android.widget.Button(context);
+        avatarButton.setText("选择头像（可空）");
+        layout.addView(avatarButton);
+        android.widget.ScrollView scrollView = new android.widget.ScrollView(context);
+        scrollView.addView(layout);
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(context)
                 .setTitle("新建联系人")
-                .setView(layout)
-                .setPositiveButton("添加", (dialog, which) -> {
+                .setView(scrollView)
+                .setPositiveButton("添加", (d, which) -> {
                     String name = nameEdit.getText().toString().trim();
                     if (name.length() == 0) {
                         return;
                     }
-                    long newUserId = org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
-                            .addLocalContact(name, premiumCheck.isChecked(), 0);
+                    org.telegram.messenger.local.LocalMode localMode =
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+                    long newUserId = localMode.addLocalContact(name, premiumCheck.isChecked(), 0);
+                    localMode.updateUserProfile(newUserId, name, null,
+                            usernameEdit.getText().toString(), phoneEdit.getText().toString(), null);
+                    if (localNewContactAvatarUri != null) {
+                        localMode.setUserAvatarFromUri(newUserId, localNewContactAvatarUri);
+                        localNewContactAvatarUri = null;
+                    }
                     // 让新联系人立刻出现在对话列表（空对话），并给用户一个明确反馈。
-                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).ensureDialog(newUserId);
+                    localMode.ensureDialog(newUserId);
                     android.widget.Toast.makeText(context, "已添加联系人：" + name, android.widget.Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
-                .show();
+                .create();
+        avatarButton.setOnClickListener(v -> {
+            // 选图会盖住表单：先藏起对话框，选完回来再显示，表单内容不丢。
+            dialog.hide();
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                    .startAvatarPick(this, 2, 0, uri -> {
+                        localNewContactAvatarUri = uri;
+                        avatarButton.setText("头像已选（点此重选）");
+                    }, () -> {
+                        if (!dialog.isShowing()) {
+                            dialog.show();
+                        }
+                    });
+        });
+        dialog.show();
     }
 
-    // 「本地助手」小表单（v3）：改自己的资料——名字 + 我的会员开关。
-    // 预填当前 self 的名字/会员状态；落盘走 LocalMode.updateSelfProfile
-    // （内存/库/账号配置三处同步），结果用 Toast 反馈。
+    // 「本地助手」（phase2 调试模式）：改自己的个人信息——昵称/姓氏/用户名/
+    // 手机号/会员/头像，统一走 LocalMode.showEditUserDialog。
     private void showLocalAssistantDialog() {
-        Context context = getParentActivity();
-        if (context == null) {
+        org.telegram.messenger.local.LocalMode localMode =
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+        localMode.showEditUserDialog(this, localMode.selfId(), null);
+    }
+
+    @Override
+    public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+        // 本地离线模式（phase2）：新建联系人选头像的回传。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()
+                && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .handleAvatarActivityResult(requestCode, resultCode, data)) {
             return;
         }
-        TLRPC.User self = UserConfig.getInstance(currentAccount).getCurrentUser();
-        LinearLayout layout = new LinearLayout(context);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        final EditText nameEdit = new EditText(context);
-        nameEdit.setHint("我的名字");
-        if (self != null && self.first_name != null) {
-            nameEdit.setText(self.first_name);
-        }
-        layout.addView(nameEdit);
-        final CheckBox premiumCheck = new CheckBox(context);
-        premiumCheck.setText("我的会员（Premium 星标）");
-        premiumCheck.setChecked(self != null && self.premium);
-        layout.addView(premiumCheck);
-        new android.app.AlertDialog.Builder(context)
-                .setTitle("本地助手")
-                .setView(layout)
-                .setPositiveButton("保存", (dialog, which) -> {
-                    String name = nameEdit.getText().toString().trim();
-                    boolean ok = org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
-                            .updateSelfProfile(name, premiumCheck.isChecked());
-                    android.widget.Toast.makeText(context, ok ? "我的资料已更新" : "保存失败", android.widget.Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        super.onActivityResultFragment(requestCode, resultCode, data);
     }
 
     private void openWriteContacts() {
