@@ -52,6 +52,7 @@ import org.telegram.SQLite.SQLiteCursor;
 import org.telegram.SQLite.SQLiteDatabase;
 import org.telegram.SQLite.SQLiteException;
 import org.telegram.SQLite.SQLitePreparedStatement;
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.messenger.ringtone.RingtoneDataStore;
 import org.telegram.messenger.ringtone.RingtoneUploader;
 import org.telegram.messenger.utils.EphemeralMessagesHelper;
@@ -425,6 +426,125 @@ public class MediaDataController extends BaseController {
         botKeyboardsByMids.clear();
     }
 
+    // offline-audit impl2：本地模式统一判据 + 种子/反应本地合成。
+    // 总闸丢弃 sendRequest 且永不回调，本文件所有②类路径在此收口：
+    // 入口本地应答（读 cache/DB/prefs 或合成空状态）+ 清 loading + 发通知。
+    private boolean isLocal() {
+        return getUserConfig().isLocalMode();
+    }
+
+    private HashSet<Long> localUninstalledStickerSetIds() {
+        HashSet<Long> result = new HashSet<>();
+        try {
+            Set<String> values = MessagesController.getEmojiSettings(currentAccount)
+                    .getStringSet("local_uninstalled_sticker_sets", null);
+            if (values != null) {
+                for (String value : values) {
+                    result.add(Long.parseLong(value));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    private void setLocalStickerSetUninstalled(long setId, boolean uninstalled) {
+        HashSet<Long> ids = localUninstalledStickerSetIds();
+        if (uninstalled) {
+            ids.add(setId);
+        } else {
+            ids.remove(setId);
+        }
+        HashSet<String> values = new HashSet<>();
+        for (Long id : ids) {
+            values.add(String.valueOf(id));
+        }
+        MessagesController.getEmojiSettings(currentAccount).edit()
+                .putStringSet("local_uninstalled_sticker_sets", values).apply();
+    }
+
+    // 种子贴纸包（LocalMode 注册表 AnimatedEmoji/HotCherry/导入包）合并进
+    // 本地列表：已在 DB 列表中的保持原位（排序持久化靠它），缺失的追加，
+    // 用户卸载过的种子包不复活。
+    private ArrayList<TLRPC.TL_messages_stickerSet> mergeLocalSeedStickerSets(int type, ArrayList<TLRPC.TL_messages_stickerSet> array) {
+        if (type != TYPE_IMAGE && type != TYPE_EMOJIPACKS && type != TYPE_EMOJI) {
+            return array;
+        }
+        HashSet<Long> present = new HashSet<>();
+        for (int i = 0; i < array.size(); i++) {
+            if (array.get(i) != null && array.get(i).set != null) {
+                present.add(array.get(i).set.id);
+            }
+        }
+        HashSet<Long> uninstalled = localUninstalledStickerSetIds();
+        ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+        for (int i = 0; i < seedSets.size(); i++) {
+            TLRPC.TL_messages_stickerSet seedSet = seedSets.get(i);
+            boolean emojiSet = seedSet.set.emojis;
+            if (type == TYPE_IMAGE && emojiSet || type != TYPE_IMAGE && !emojiSet) {
+                continue;
+            }
+            if (present.contains(seedSet.set.id) || uninstalled.contains(seedSet.set.id)) {
+                continue;
+            }
+            array.add(seedSet);
+        }
+        return array;
+    }
+
+    private ArrayList<TLRPC.TL_availableReaction> buildLocalReactions() {
+        String[] emojis = new String[]{
+                "\u2764\uFE0F", "\uD83D\uDC4D", "\uD83D\uDC4E", "\uD83D\uDD25", "\uD83E\uDD70",
+                "\uD83D\uDC4F", "\uD83D\uDE01", "\uD83E\uDD14", "\uD83E\uDD2F", "\uD83D\uDE31",
+                "\uD83E\uDD2C", "\uD83D\uDE22", "\uD83C\uDF89", "\uD83E\uDD29", "\uD83E\uDD2E",
+                "\uD83D\uDCA9", "\uD83D\uDE4F", "\uD83D\uDC4C", "\uD83D\uDD4A", "\uD83E\uDD21",
+                "\uD83E\uDD71", "\uD83E\uDD74", "\uD83D\uDE0D", "\uD83D\uDC33", "\uD83C\uDF1A",
+                "\uD83C\uDF2D", "\uD83D\uDCAF", "\uD83E\uDD23", "\u26A1", "\uD83C\uDF4C",
+                "\uD83C\uDFC6", "\uD83D\uDC94", "\uD83E\uDD28", "\uD83D\uDE10", "\uD83C\uDF53",
+                "\uD83C\uDF3E", "\uD83D\uDC8B", "\uD83D\uDD95", "\uD83D\uDE08", "\uD83D\uDE34",
+                "\uD83D\uDE2D", "\uD83E\uDD13", "\uD83D\uDC7B", "\uD83D\uDC40", "\uD83C\uDF83",
+                "\uD83D\uDE48", "\uD83D\uDE07", "\uD83D\uDE28", "\uD83E\uDD1D", "\u270D\uFE0F",
+                "\uD83E\uDD17", "\uD83E\uDEE1", "\uD83C\uDF85", "\uD83C\uDF84", "\u2603\uFE0F",
+                "\uD83D\uDC85", "\uD83E\uDD2A", "\uD83D\uDDFF", "\uD83C\uDD92", "\uD83D\uDC98",
+                "\uD83D\uDE49", "\uD83E\uDD84", "\uD83D\uDE18", "\uD83D\uDC8A", "\uD83D\uDE4A",
+                "\uD83D\uDE0E", "\uD83D\uDC7E", "\uD83D\uDE21"
+        };
+        ArrayList<TLRPC.TL_availableReaction> result = new ArrayList<>();
+        for (int i = 0; i < emojis.length; i++) {
+            TLRPC.TL_availableReaction reaction = new TLRPC.TL_availableReaction();
+            reaction.reaction = emojis[i];
+            reaction.title = emojis[i];
+            reaction.inactive = false;
+            reaction.premium = false;
+            TLRPC.Document icon = LocalMode.getInstance(currentAccount).getLocalIconDocumentByAlt(emojis[i]);
+            if (icon == null) {
+                icon = new TLRPC.TL_documentEmpty();
+            }
+            reaction.static_icon = icon;
+            reaction.appear_animation = icon;
+            reaction.select_animation = icon;
+            reaction.activate_animation = icon;
+            reaction.effect_animation = icon;
+            result.add(reaction);
+        }
+        return result;
+    }
+
+    private void adjustArchivedStickersCount(int type, int delta) {
+        SharedPreferences preferences = MessagesController.getNotificationsSettings(currentAccount);
+        int count = Math.max(0, preferences.getInt("archivedStickersCount" + type, 0) + delta);
+        archivedStickersCount[type] = count;
+        preferences.edit().putInt("archivedStickersCount" + type, count).commit();
+        getNotificationCenter().postNotificationName(NotificationCenter.archivedStickersCountDidLoad, type);
+    }
+
+    private TLRPC.TL_emojiList buildLocalEmojiList() {
+        TLRPC.TL_emojiList emojiList = new TLRPC.TL_emojiList();
+        emojiList.hash = 1;
+        emojiList.document_id.addAll(LocalMode.getInstance(currentAccount).getLocalIconDocumentIds(60));
+        return emojiList;
+    }
+
     public boolean areStickersLoaded(int type) {
         return stickersLoaded[type];
     }
@@ -565,7 +685,16 @@ public class MediaDataController extends BaseController {
                     }
                 }
                 processLoadedMenuBots(bots, hash, date, true);
+                if (isLocal() && onDone != null) {
+                    AndroidUtilities.runOnUIThread(onDone);
+                }
             });
+        } else if (isLocal()) {
+            // 本地无 attach bot：以现有 cache（可为空）收尾，onDone 照跑。
+            processLoadedMenuBots(attachMenuBots, menuBotsUpdateHash, (int) (System.currentTimeMillis() / 1000), false);
+            if (onDone != null) {
+                AndroidUtilities.runOnUIThread(onDone);
+            }
         } else {
             TLRPC.TL_messages_getAttachMenuBots req = new TLRPC.TL_messages_getAttachMenuBots();
             req.hash = force ? 0 : menuBotsUpdateHash;
@@ -606,9 +735,12 @@ public class MediaDataController extends BaseController {
             }
         }
 
+        if (isLocal()) {
+            isLoadingMenuBots = false;
+        }
         if (!cache) {
             putMenuBotsToCache(bots, hash, date);
-        } else if (forceReload || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) {
+        } else if (!isLocal() && (forceReload || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60)) {
             loadAttachMenuBots(false, true);
         }
     }
@@ -676,6 +808,8 @@ public class MediaDataController extends BaseController {
                 }
                 processLoadedPremiumPromo(premiumPromo, date, true);
             });
+        } else if (isLocal()) {
+            processLoadedPremiumPromo(premiumPromo, (int) (System.currentTimeMillis() / 1000), false);
         } else {
             TLRPC.TL_help_getPremiumPromo req = new TLRPC.TL_help_getPremiumPromo();
             getConnectionsManager().sendRequest(req, (response, error) -> {
@@ -702,7 +836,7 @@ public class MediaDataController extends BaseController {
             }
             isLoadingPremiumPromo = false;
         } else {
-            if (premiumPromo == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60 * 24) {
+            if (!isLocal() && (premiumPromo == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60 * 24)) {
                 loadPremiumPromo(false);
             } else {
                 isLoadingPremiumPromo = false;
@@ -776,9 +910,19 @@ public class MediaDataController extends BaseController {
                 int finalHash = hash;
                 int finalDate = date;
                 AndroidUtilities.runOnUIThread(() -> {
-                    processLoadedReactions(finalReactions, finalHash, finalDate, true);
+                    if (isLocal() && (finalReactions == null || finalReactions.isEmpty())) {
+                        processLoadedReactions(buildLocalReactions(), 1, (int) (System.currentTimeMillis() / 1000), false);
+                    } else {
+                        processLoadedReactions(finalReactions, finalHash, finalDate, true);
+                    }
                 });
             });
+        } else if (isLocal()) {
+            if (reactionsList.isEmpty()) {
+                processLoadedReactions(buildLocalReactions(), 1, (int) (System.currentTimeMillis() / 1000), false);
+            } else {
+                processLoadedReactions(null, 0, (int) (System.currentTimeMillis() / 1000), false);
+            }
         } else {
             TLRPC.TL_messages_getAvailableReactions req = new TLRPC.TL_messages_getAvailableReactions();
             req.hash = lastHash != null ? lastHash : reactionsUpdateHash;
@@ -820,7 +964,7 @@ public class MediaDataController extends BaseController {
         isLoadingReactions = false;
         if (!cache) {
             putReactionsToCache(reactions, hash, date);
-        } else if (Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60 || true) {
+        } else if (!isLocal() && (Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60 || true)) {
             loadReactions(false, hash);
         }
     }
@@ -942,6 +1086,18 @@ public class MediaDataController extends BaseController {
     }
 
     public void clearRecentStickers() {
+        if (isLocal()) {
+            getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                try {
+                    getMessagesStorage().getDatabase().executeFast("DELETE FROM web_recent_v3 WHERE type = " + 3).stepThis().dispose();
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+            });
+            recentStickers[TYPE_IMAGE].clear();
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.recentDocumentsDidLoad, false, TYPE_IMAGE);
+            return;
+        }
         TLRPC.TL_messages_clearRecentStickers req = new TLRPC.TL_messages_clearRecentStickers();
         getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
             if (response instanceof TLRPC.TL_boolTrue) {
@@ -995,13 +1151,15 @@ public class MediaDataController extends BaseController {
                 req.id.file_reference = new byte[0];
             }
             req.unfave = remove;
-            getConnectionsManager().sendRequest(req, (response, error) -> {
-                if (error != null && FileRefController.isFileRefError(error.text) && parentObject != null) {
-                    getFileRefController().requestReference(parentObject, req);
-                } else {
-                    AndroidUtilities.runOnUIThread(() -> getMediaDataController().loadRecents(MediaDataController.TYPE_FAVE, false, false, true));
-                }
-            });
+            if (!isLocal()) {
+                getConnectionsManager().sendRequest(req, (response, error) -> {
+                    if (error != null && FileRefController.isFileRefError(error.text) && parentObject != null) {
+                        getFileRefController().requestReference(parentObject, req);
+                    } else {
+                        AndroidUtilities.runOnUIThread(() -> getMediaDataController().loadRecents(MediaDataController.TYPE_FAVE, false, false, true));
+                    }
+                });
+            }
             maxCount = getMessagesController().maxFaveStickersCount;
         } else {
             if (type == TYPE_IMAGE && remove) {
@@ -1015,11 +1173,13 @@ public class MediaDataController extends BaseController {
                     req.id.file_reference = new byte[0];
                 }
                 req.unsave = true;
-                getConnectionsManager().sendRequest(req, (response, error) -> {
-                    if (error != null && FileRefController.isFileRefError(error.text) && parentObject != null) {
-                        getFileRefController().requestReference(parentObject, req);
-                    }
-                });
+                if (!isLocal()) {
+                    getConnectionsManager().sendRequest(req, (response, error) -> {
+                        if (error != null && FileRefController.isFileRefError(error.text) && parentObject != null) {
+                            getFileRefController().requestReference(parentObject, req);
+                        }
+                    });
+                }
             }
             maxCount = getMessagesController().maxRecentStickersCount;
         }
@@ -1073,11 +1233,13 @@ public class MediaDataController extends BaseController {
             req.id.file_reference = new byte[0];
         }
         req.unsave = true;
-        getConnectionsManager().sendRequest(req, (response, error) -> {
-            if (error != null && FileRefController.isFileRefError(error.text)) {
-                getFileRefController().requestReference("gif", req);
-            }
-        });
+        if (!isLocal()) {
+            getConnectionsManager().sendRequest(req, (response, error) -> {
+                if (error != null && FileRefController.isFileRefError(error.text)) {
+                    getFileRefController().requestReference("gif", req);
+                }
+            });
+        }
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
             try {
                 getMessagesStorage().getDatabase().executeFast("DELETE FROM web_recent_v3 WHERE id = '" + document.id + "' AND type = 2").stepThis().dispose();
@@ -1617,6 +1779,30 @@ public class MediaDataController extends BaseController {
         if (onDone == null) {
             return;
         }
+        if (isLocal()) {
+            TLRPC.TL_messages_stickerSet found = null;
+            if (inputStickerSet instanceof TLRPC.TL_inputStickerSetID) {
+                found = stickerSetsById.get(inputStickerSet.id);
+            } else if (inputStickerSet instanceof TLRPC.TL_inputStickerSetShortName && inputStickerSet.short_name != null) {
+                found = stickerSetsByName.get(inputStickerSet.short_name.toLowerCase());
+            }
+            if (found == null) {
+                ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+                for (int i = 0; i < seedSets.size(); i++) {
+                    TLRPC.TL_messages_stickerSet seedSet = seedSets.get(i);
+                    if (inputStickerSet instanceof TLRPC.TL_inputStickerSetID && seedSet.set.id == inputStickerSet.id
+                            || inputStickerSet instanceof TLRPC.TL_inputStickerSetShortName && inputStickerSet.short_name != null
+                            && seedSet.set.short_name.equalsIgnoreCase(inputStickerSet.short_name)
+                            || inputStickerSet instanceof TLRPC.TL_inputStickerSetAnimatedEmoji && seedSet.set.emojis) {
+                        found = seedSet;
+                        break;
+                    }
+                }
+            }
+            TLRPC.TL_messages_stickerSet finalFound = found;
+            AndroidUtilities.runOnUIThread(() -> onDone.run(finalFound != null, finalFound));
+            return;
+        }
         final String key = inputSetKey(inputStickerSet);
         ArrayList<Utilities.Callback2<Boolean, TLRPC.TL_messages_stickerSet>> loading = loadingStickerSets.get(key);
         if (loading != null && loading.size() > 0) {
@@ -1664,7 +1850,7 @@ public class MediaDataController extends BaseController {
                         set = null;
                     }
                     cursor.dispose();
-                    if (set == null || set.set == null || set.set.hash != stickerSet.hash) {
+                    if (!isLocal() && (set == null || set.set == null || set.set.hash != stickerSet.hash)) {
                         loadGroupStickerSet(stickerSet, false);
                     }
                     if (set != null && set.set != null) {
@@ -1677,6 +1863,14 @@ public class MediaDataController extends BaseController {
                     FileLog.e(e);
                 }
             });
+        } else if (isLocal()) {
+            TLRPC.TL_messages_stickerSet set = stickerSetsById.get(stickerSet.id);
+            if (set != null) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    groupStickerSets.put(set.set.id, set);
+                    getNotificationCenter().postNotificationName(NotificationCenter.groupStickersDidLoad, set.set.id, set);
+                });
+            }
         } else {
             TLRPC.TL_messages_getStickerSet req = new TLRPC.TL_messages_getStickerSet();
             req.stickerset = new TLRPC.TL_inputStickerSetID();
@@ -1912,6 +2106,13 @@ public class MediaDataController extends BaseController {
     }
 
     public void loadRecents(int type, boolean gif, boolean cache, boolean force) {
+        if (isLocal() && !cache) {
+            if (gif ? recentGifsLoaded : recentStickersLoaded[type]) {
+                getNotificationCenter().postNotificationName(NotificationCenter.recentDocumentsDidLoad, gif, type);
+                return;
+            }
+            cache = true;
+        }
         if (gif) {
             if (loadingRecentGifs) {
                 return;
@@ -1977,7 +2178,9 @@ public class MediaDataController extends BaseController {
                             preloadNextGreetingsSticker();
                         }
                         getNotificationCenter().postNotificationName(NotificationCenter.recentDocumentsDidLoad, gif, type);
-                        loadRecents(type, gif, false, false);
+                        if (!isLocal()) {
+                            loadRecents(type, gif, false, false);
+                        }
                     });
                 } catch (Throwable e) {
                     getMessagesStorage().checkSQLException(e);
@@ -2211,6 +2414,9 @@ public class MediaDataController extends BaseController {
             return 0;
         });
         loadHash[type] = calcStickersHash(stickerSets[type]);
+        if (isLocal()) {
+            putStickersToCache(type, stickerSets[type], loadDate[type], loadHash[type]);
+        }
         getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, forceUpdateUi);
         //loadStickers(type, false, true);
     }
@@ -2267,7 +2473,12 @@ public class MediaDataController extends BaseController {
         }
         loadHash[type] = calcStickersHash(stickerSets[type]);
         getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
-        loadStickers(type, false, true);
+        if (isLocal()) {
+            putStickersToCache(type, stickerSets[type], (int) (System.currentTimeMillis() / 1000), loadHash[type]);
+            setLocalStickerSetUninstalled(set.set.id, false);
+        } else {
+            loadStickers(type, false, true);
+        }
     }
 
     public void loadFeaturedStickers(boolean emoji, boolean cache) {
@@ -2275,6 +2486,9 @@ public class MediaDataController extends BaseController {
             return;
         }
         loadingFeaturedStickers[emoji ? 1 : 0] = true;
+        if (isLocal() && !cache && !featuredStickersLoaded[emoji ? 1 : 0]) {
+            cache = true;
+        }
         if (cache) {
             getMessagesStorage().getStorageQueue().postRunnable(() -> {
                 ArrayList<TLRPC.StickerSetCovered> newStickerArray = null;
@@ -2317,6 +2531,9 @@ public class MediaDataController extends BaseController {
                 }
                 processLoadedFeaturedStickers(emoji, newStickerArray, unread, premium, true, date, hash);
             });
+        } else if (isLocal()) {
+            processLoadedFeaturedStickers(emoji, featuredStickerSets[emoji ? 1 : 0], unreadStickerSets[emoji ? 1 : 0],
+                    loadFeaturedPremium, false, (int) (System.currentTimeMillis() / 1000), loadFeaturedHash[emoji ? 1 : 0]);
         } else {
             final long hash;
             TLObject req;
@@ -2354,7 +2571,7 @@ public class MediaDataController extends BaseController {
             featuredStickersLoaded[emoji ? 1 : 0] = true;
         });
         Utilities.stageQueue.postRunnable(() -> {
-            if (cache && (res == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) || !cache && res == null && hash == 0) {
+            if (!isLocal() && (cache && (res == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) || !cache && res == null && hash == 0)) {
                 AndroidUtilities.runOnUIThread(() -> {
                     if (res != null && hash != 0) {
                         loadFeaturedHash[emoji ? 1 : 0] = hash;
@@ -2394,7 +2611,12 @@ public class MediaDataController extends BaseController {
                     FileLog.e(e);
                 }
             } else {
-                AndroidUtilities.runOnUIThread(() -> loadFeaturedDate[emoji ? 1 : 0] = date);
+                AndroidUtilities.runOnUIThread(() -> {
+                    loadFeaturedDate[emoji ? 1 : 0] = date;
+                    if (isLocal()) {
+                        getNotificationCenter().postNotificationName(emoji ? NotificationCenter.featuredEmojiDidLoad : NotificationCenter.featuredStickersDidLoad);
+                    }
+                });
                 putFeaturedStickersToCache(emoji, null, null, date, 0, premium);
             }
         });
@@ -2480,7 +2702,7 @@ public class MediaDataController extends BaseController {
         loadFeaturedHash[emoji ? 1 : 0] = calcFeaturedStickersHash(emoji, featuredStickerSets[emoji ? 1 : 0]);
         getNotificationCenter().postNotificationName(emoji ? NotificationCenter.featuredEmojiDidLoad : NotificationCenter.featuredStickersDidLoad);
         putFeaturedStickersToCache(emoji, featuredStickerSets[emoji ? 1 : 0], unreadStickerSets[emoji ? 1 : 0], loadFeaturedDate[emoji ? 1 : 0], loadFeaturedHash[emoji ? 1 : 0], loadFeaturedPremium);
-        if (query) {
+        if (query && !isLocal()) {
             TLRPC.TL_messages_readFeaturedStickers req = new TLRPC.TL_messages_readFeaturedStickers();
             getConnectionsManager().sendRequest(req, (response, error) -> {
 
@@ -2505,11 +2727,13 @@ public class MediaDataController extends BaseController {
             return;
         }
         readingStickerSets[emoji ? 1 : 0].add(id);
-        TLRPC.TL_messages_readFeaturedStickers req = new TLRPC.TL_messages_readFeaturedStickers();
-        req.id.add(id);
-        getConnectionsManager().sendRequest(req, (response, error) -> {
+        if (!isLocal()) {
+            TLRPC.TL_messages_readFeaturedStickers req = new TLRPC.TL_messages_readFeaturedStickers();
+            req.id.add(id);
+            getConnectionsManager().sendRequest(req, (response, error) -> {
 
-        });
+            });
+        }
         AndroidUtilities.runOnUIThread(() -> {
             unreadStickerSets[emoji ? 1 : 0].remove(id);
             readingStickerSets[emoji ? 1 : 0].remove(id);
@@ -2556,6 +2780,14 @@ public class MediaDataController extends BaseController {
     }
 
     private void verifyAnimatedStickerMessageInternal(TLRPC.Message message, String name) {
+        if (isLocal()) {
+            message.stickerVerified = 2;
+            ArrayList<TLRPC.Message> localMessages = new ArrayList<>();
+            localMessages.add(message);
+            getNotificationCenter().postNotificationName(NotificationCenter.didVerifyMessagesStickers, localMessages);
+            getMessagesStorage().updateMessageVerifyFlags(localMessages);
+            return;
+        }
         ArrayList<TLRPC.Message> messages = verifyingMessages.get(name);
         if (messages == null) {
             messages = new ArrayList<>();
@@ -2594,6 +2826,12 @@ public class MediaDataController extends BaseController {
     }
 
     public void loadArchivedStickersCount(int type, boolean cache) {
+        if (isLocal()) {
+            SharedPreferences preferences = MessagesController.getNotificationsSettings(currentAccount);
+            archivedStickersCount[type] = preferences.getInt("archivedStickersCount" + type, 0);
+            getNotificationCenter().postNotificationName(NotificationCenter.archivedStickersCountDidLoad, type);
+            return;
+        }
         if (cache) {
             SharedPreferences preferences = MessagesController.getNotificationsSettings(currentAccount);
             int count = preferences.getInt("archivedStickersCount" + type, -1);
@@ -2626,6 +2864,27 @@ public class MediaDataController extends BaseController {
 
     private void processLoadStickersResponse(int type, TLRPC.TL_messages_allStickers res, Runnable onDone) {
         ArrayList<TLRPC.TL_messages_stickerSet> newStickerArray = new ArrayList<>();
+        if (isLocal()) {
+            HashMap<Long, TLRPC.TL_messages_stickerSet> seedById = new HashMap<>();
+            ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+            for (int i = 0; i < seedSets.size(); i++) {
+                seedById.put(seedSets.get(i).set.id, seedSets.get(i));
+            }
+            for (int a = 0; a < res.sets.size(); a++) {
+                TLRPC.StickerSet stickerSet = res.sets.get(a);
+                TLRPC.TL_messages_stickerSet fullSet = stickerSetsById.get(stickerSet.id);
+                if (fullSet == null) {
+                    fullSet = seedById.get(stickerSet.id);
+                }
+                if (fullSet != null) {
+                    fullSet.set.archived = stickerSet.archived;
+                    fullSet.set.installed = stickerSet.installed;
+                    newStickerArray.add(fullSet);
+                }
+            }
+            processLoadedStickers(type, newStickerArray, false, (int) (System.currentTimeMillis() / 1000), res.hash2, onDone);
+            return;
+        }
         if (res.sets.isEmpty()) {
             processLoadedStickers(type, newStickerArray, false, (int) (System.currentTimeMillis() / 1000), res.hash2, onDone);
         } else {
@@ -2677,6 +2936,11 @@ public class MediaDataController extends BaseController {
     }
 
     public void checkPremiumGiftStickers() {
+        if (isLocal()) {
+            loadingPremiumGiftStickers = false;
+            getNotificationCenter().postNotificationName(NotificationCenter.didUpdatePremiumGiftStickers);
+            return;
+        }
         if (getUserConfig().premiumGiftsStickerPack != null) {
             String packName = getUserConfig().premiumGiftsStickerPack;
             TLRPC.TL_messages_stickerSet set = getStickerSetByName(packName);
@@ -2709,6 +2973,11 @@ public class MediaDataController extends BaseController {
     }
 
     public void checkTonGiftStickers() {
+        if (isLocal()) {
+            loadingPremiumTonStickers = false;
+            getNotificationCenter().postNotificationName(NotificationCenter.didUpdateTonGiftStickers);
+            return;
+        }
         if (getUserConfig().premiumTonStickerPack != null) {
             String packName = getUserConfig().premiumTonStickerPack;
             TLRPC.TL_messages_stickerSet set = getStickerSetByName(packName);
@@ -2741,6 +3010,10 @@ public class MediaDataController extends BaseController {
     }
 
     public void checkGenericAnimations() {
+        if (isLocal()) {
+            loadingGenericAnimations = false;
+            return;
+        }
         if (getUserConfig().genericAnimationsStickerPack != null) {
             String packName = getUserConfig().genericAnimationsStickerPack;
             TLRPC.TL_messages_stickerSet set = getStickerSetByName(packName);
@@ -2776,6 +3049,10 @@ public class MediaDataController extends BaseController {
     }
 
     public void checkDefaultTopicIcons() {
+        if (isLocal()) {
+            loadingDefaultTopicIcons = false;
+            return;
+        }
         if (getUserConfig().defaultTopicIcons != null) {
             String packName = getUserConfig().defaultTopicIcons;
             TLRPC.TL_messages_stickerSet set = getStickerSetByName(packName);
@@ -2834,6 +3111,22 @@ public class MediaDataController extends BaseController {
                 }
                 processLoadedDiceStickers(name, isEmoji, stickerSet, true, date);
             });
+        } else if (isLocal()) {
+            TLRPC.TL_messages_stickerSet found = getStickerSetByName(name);
+            if (found == null) {
+                found = getStickerSetByEmojiOrName(name);
+            }
+            if (found == null) {
+                ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+                for (int i = 0; i < seedSets.size(); i++) {
+                    TLRPC.TL_messages_stickerSet seedSet = seedSets.get(i);
+                    if (seedSet.set.short_name.equalsIgnoreCase(name) || isEmoji && seedSet.set.emojis) {
+                        found = seedSet;
+                        break;
+                    }
+                }
+            }
+            processLoadedDiceStickers(name, isEmoji, found, false, (int) (System.currentTimeMillis() / 1000));
         } else {
             TLRPC.TL_messages_getStickerSet req = new TLRPC.TL_messages_getStickerSet();
             if (Objects.equals(getUserConfig().premiumGiftsStickerPack, name)) {
@@ -2863,7 +3156,7 @@ public class MediaDataController extends BaseController {
     private void processLoadedDiceStickers(String name, boolean isEmoji, TLRPC.TL_messages_stickerSet res, boolean cache, int date) {
         AndroidUtilities.runOnUIThread(() -> loadingDiceStickerSets.remove(name));
         Utilities.stageQueue.postRunnable(() -> {
-            if (cache && (res == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60 * 24)) {
+            if (!isLocal() && cache && (res == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60 * 24)) {
                 AndroidUtilities.runOnUIThread(() -> loadStickersByEmojiOrName(name, isEmoji, false), res == null && !cache ? 1000 : 0);
                 if (res == null) {
                     return;
@@ -2970,6 +3263,17 @@ public class MediaDataController extends BaseController {
         } else if (type != TYPE_EMOJI) {
             loadArchivedStickersCount(type, cache);
         }
+        if (isLocal() && type >= stickerSets.length && type != TYPE_FEATURED && type != TYPE_FEATURED_EMOJIPACKS) {
+            stickersLoaded[type] = true;
+            getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
+            if (onFinish != null) {
+                onFinish.run(new ArrayList<>());
+            }
+            return;
+        }
+        if (isLocal() && !cache && type != TYPE_FEATURED && type != TYPE_FEATURED_EMOJIPACKS) {
+            cache = true;
+        }
         loadingStickers[type] = true;
         if (cache) {
             getMessagesStorage().getStorageQueue().postRunnable(() -> {
@@ -2999,9 +3303,12 @@ public class MediaDataController extends BaseController {
                         cursor.dispose();
                     }
                 }
-                processLoadedStickers(type, newStickerArray, true, date, hash, () -> {
+                ArrayList<TLRPC.TL_messages_stickerSet> finalArray = isLocal()
+                        ? mergeLocalSeedStickerSets(type, newStickerArray) : newStickerArray;
+                processLoadedStickers(type, finalArray, true, isLocal() ? (int) (System.currentTimeMillis() / 1000) : date,
+                        isLocal() ? calcStickersHash(finalArray) : hash, () -> {
                     if (onFinish != null) {
-                        onFinish.run(newStickerArray);
+                        onFinish.run(finalArray);
                     }
                 });
             });
@@ -3182,7 +3489,7 @@ public class MediaDataController extends BaseController {
             }
         });
         Utilities.stageQueue.postRunnable(() -> {
-            if (cache && (res == null || BuildVars.DEBUG_PRIVATE_VERSION || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) || !cache && res == null && hash == 0) {
+            if (!isLocal() && (cache && (res == null || BuildVars.DEBUG_PRIVATE_VERSION || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) || !cache && res == null && hash == 0)) {
                 AndroidUtilities.runOnUIThread(() -> {
                     if (res != null && hash != 0) {
                         loadHash[type] = hash;
@@ -3550,6 +3857,70 @@ public class MediaDataController extends BaseController {
     }
 
     private void toggleStickerSetInternal(Context context, int toggle, BaseFragment baseFragment, FrameLayout bulletinContainer, boolean showSettings, TLObject stickerSetObject, TLRPC.StickerSet stickerSet, TLRPC.Document sticker, int type, boolean showTooltip) {
+        if (isLocal()) {
+            // 本地安装/归档/卸载闭环：内存集合已由 toggleStickerSet 改过，
+            // 这里补齐新装集入列、卸载/归档持久标记、计数与 bulletin。
+            removingStickerSetsUndos.remove(stickerSet.id);
+            boolean wasUninstalled = localUninstalledStickerSetIds().contains(stickerSet.id);
+            if (toggle == 2) {
+                markSetInstalling(stickerSet.id, true);
+                TLRPC.TL_messages_stickerSet fullSet = stickerSetsById.get(stickerSet.id);
+                if (fullSet == null && stickerSetObject instanceof TLRPC.TL_messages_stickerSet) {
+                    fullSet = (TLRPC.TL_messages_stickerSet) stickerSetObject;
+                }
+                if (fullSet == null) {
+                    ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+                    for (int i = 0; i < seedSets.size(); i++) {
+                        if (seedSets.get(i).set.id == stickerSet.id) {
+                            fullSet = seedSets.get(i);
+                            break;
+                        }
+                    }
+                }
+                if (fullSet != null) {
+                    fullSet.set.archived = false;
+                    fullSet.set.installed = true;
+                    boolean present = false;
+                    for (int i = 0; i < stickerSets[type].size(); i++) {
+                        if (stickerSets[type].get(i).set.id == stickerSet.id) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        stickerSets[type].add(0, fullSet);
+                    }
+                    stickerSetsById.put(stickerSet.id, fullSet);
+                    installedStickerSetsById.put(stickerSet.id, fullSet);
+                    if (fullSet.set.short_name != null) {
+                        stickerSetsByName.put(fullSet.set.short_name.toLowerCase(), fullSet);
+                    }
+                }
+                setLocalStickerSetUninstalled(stickerSet.id, false);
+                if (wasUninstalled) {
+                    adjustArchivedStickersCount(type, -1);
+                }
+                markSetInstalling(stickerSet.id, false);
+            } else if (toggle == 1) {
+                setLocalStickerSetUninstalled(stickerSet.id, true);
+                adjustArchivedStickersCount(type, 1);
+            } else {
+                markSetUninstalling(stickerSet.id, true);
+                setLocalStickerSetUninstalled(stickerSet.id, true);
+                markSetUninstalling(stickerSet.id, false);
+            }
+            loadHash[type] = calcStickersHash(stickerSets[type]);
+            putStickersToCache(type, stickerSets[type], (int) (System.currentTimeMillis() / 1000), loadHash[type]);
+            getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
+            if (toggle == 2 && showTooltip) {
+                if (bulletinContainer != null) {
+                    Bulletin.make(bulletinContainer, new StickerSetBulletinLayout(context, stickerSetObject, StickerSetBulletinLayout.TYPE_ADDED, sticker, baseFragment.getResourceProvider()), Bulletin.DURATION_SHORT).show();
+                } else if (baseFragment != null) {
+                    Bulletin.make(baseFragment, new StickerSetBulletinLayout(context, stickerSetObject, StickerSetBulletinLayout.TYPE_ADDED, sticker, baseFragment.getResourceProvider()), Bulletin.DURATION_SHORT).show();
+                }
+            }
+            return;
+        }
         TLRPC.TL_inputStickerSetID stickerSetID = new TLRPC.TL_inputStickerSetID();
         stickerSetID.access_hash = stickerSet.access_hash;
         stickerSetID.id = stickerSet.id;
@@ -3624,6 +3995,22 @@ public class MediaDataController extends BaseController {
         putStickersToCache(type, this.stickerSets[type], loadDate[type], loadHash[type]);
         getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
 
+        if (isLocal()) {
+            for (int i = 0; i < stickerSetListSize; i++) {
+                long setId = stickerSetList.get(i).id;
+                if (toggle == 2) {
+                    setLocalStickerSetUninstalled(setId, false);
+                } else {
+                    setLocalStickerSetUninstalled(setId, true);
+                }
+            }
+            if (toggle == 1) {
+                adjustArchivedStickersCount(type, stickerSetListSize);
+            } else if (toggle == 2) {
+                adjustArchivedStickersCount(type, -stickerSetListSize);
+            }
+            return;
+        }
         TLRPC.TL_messages_toggleStickerSets req = new TLRPC.TL_messages_toggleStickerSets();
         req.stickersets = inputStickerSets;
         switch (toggle) {
@@ -4300,7 +4687,45 @@ public class MediaDataController extends BaseController {
                     }
                 }
                 cursor.dispose();
-                if (DialogObject.isEncryptedDialog(dialogId)) {
+                if (isLocal()) {
+                    for (int a = 0; a < counts.length; a++) {
+                        if (a == MEDIA_PHOTOS_ONLY || a == MEDIA_VIDEOS_ONLY) {
+                            counts[a] = 0;
+                            continue;
+                        }
+                        if (topicId != 0) {
+                            cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT COUNT(mid) FROM media_topics WHERE uid = %d AND topic_id = %d AND type = %d LIMIT 1", dialogId, topicId, a));
+                        } else {
+                            cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT COUNT(mid) FROM media_v4 WHERE uid = %d AND type = %d LIMIT 1", dialogId, a));
+                        }
+                        counts[a] = cursor.next() ? cursor.intValue(0) : 0;
+                        cursor.dispose();
+                    }
+                    if (topicId != 0) {
+                        cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT data FROM media_topics WHERE uid = %d AND topic_id = %d AND type = %d", dialogId, topicId, MEDIA_PHOTOVIDEO));
+                    } else {
+                        cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT data FROM media_v4 WHERE uid = %d AND type = %d", dialogId, MEDIA_PHOTOVIDEO));
+                    }
+                    while (cursor.next()) {
+                        if (!cursor.isNull(0)) {
+                            NativeByteBuffer data = cursor.byteBufferValue(0);
+                            if (data != null) {
+                                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                if (message != null && MessageObject.getMedia(message) instanceof TLRPC.TL_messageMediaPhoto) {
+                                    counts[MEDIA_PHOTOS_ONLY]++;
+                                } else {
+                                    counts[MEDIA_VIDEOS_ONLY]++;
+                                }
+                                data.reuse();
+                            }
+                        }
+                    }
+                    cursor.dispose();
+                    for (int a = 0; a < counts.length; a++) {
+                        putMediaCountDatabase(dialogId, topicId, a, counts[a]);
+                    }
+                    AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.mediaCountsDidLoad, dialogId, topicId, counts));
+                } else if (DialogObject.isEncryptedDialog(dialogId)) {
                     for (int a = 0; a < counts.length; a++) {
                         if (counts[a] == -1) {
                             cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT COUNT(mid) FROM media_v4 WHERE uid = %d AND type = %d LIMIT 1", dialogId, a));
@@ -4411,7 +4836,7 @@ public class MediaDataController extends BaseController {
     }
 
     public void getMediaCount(long dialogId, long topicId, int type, int classGuid, boolean fromCache) {
-        if (fromCache || DialogObject.isEncryptedDialog(dialogId)) {
+        if (fromCache || isLocal() || DialogObject.isEncryptedDialog(dialogId)) {
             getMediaCountDatabase(dialogId, topicId, type, classGuid);
         } else {
             TLRPC.TL_messages_getSearchCounters req = new TLRPC.TL_messages_getSearchCounters();
@@ -4534,7 +4959,7 @@ public class MediaDataController extends BaseController {
             }
             FileLog.d("process load media messagesCount " + messagesCount + " did " + dialogId + " topicId " + topicId + " count = " + count + " max_id=" + max_id + " min_id=" + min_id + " type = " + type + " cache = " + fromCache + " classGuid = " + classGuid + " topReached=" + topReached);
         }
-        if (fromCache != 0 && res != null && res.messages != null && ((res.messages.isEmpty() && min_id == 0) || (res.messages.size() <= 1 && min_id != 0)) && !DialogObject.isEncryptedDialog(dialogId)) {
+        if (!isLocal() && fromCache != 0 && res != null && res.messages != null && ((res.messages.isEmpty() && min_id == 0) || (res.messages.size() <= 1 && min_id != 0)) && !DialogObject.isEncryptedDialog(dialogId)) {
             if (fromCache == 2) {
                 return;
             }
@@ -4591,8 +5016,8 @@ public class MediaDataController extends BaseController {
     private void processLoadedMediaCount(int count, long dialogId, long topicId, int type, int classGuid, boolean fromCache, int old) {
         AndroidUtilities.runOnUIThread(() -> {
             boolean isEncryptedDialog = DialogObject.isEncryptedDialog(dialogId);
-            boolean reload = fromCache && (count == -1 || count == 0 && type == 2) && !isEncryptedDialog;
-            if (reload || old == 1 && !isEncryptedDialog) {
+            boolean reload = !isLocal() && fromCache && (count == -1 || count == 0 && type == 2) && !isEncryptedDialog;
+            if (reload || !isLocal() && old == 1 && !isEncryptedDialog) {
                 getMediaCount(dialogId, topicId, type, classGuid, false);
             }
             if (!reload) {
@@ -4633,6 +5058,41 @@ public class MediaDataController extends BaseController {
     private void getMediaCountDatabase(long dialogId, long topicId, int type, int classGuid) {
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
             try {
+                if (isLocal()) {
+                    int localCount = 0;
+                    SQLiteCursor localCursor;
+                    if (type == MEDIA_PHOTOS_ONLY || type == MEDIA_VIDEOS_ONLY) {
+                        if (topicId != 0) {
+                            localCursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT data FROM media_topics WHERE uid = %d AND topic_id = %d AND type = %d", dialogId, topicId, MEDIA_PHOTOVIDEO));
+                        } else {
+                            localCursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT data FROM media_v4 WHERE uid = %d AND type = %d", dialogId, MEDIA_PHOTOVIDEO));
+                        }
+                        while (localCursor.next()) {
+                            if (!localCursor.isNull(0)) {
+                                NativeByteBuffer data = localCursor.byteBufferValue(0);
+                                if (data != null) {
+                                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                    boolean isPhoto = message != null && MessageObject.getMedia(message) instanceof TLRPC.TL_messageMediaPhoto;
+                                    if (type == MEDIA_PHOTOS_ONLY && isPhoto || type == MEDIA_VIDEOS_ONLY && !isPhoto) {
+                                        localCount++;
+                                    }
+                                    data.reuse();
+                                }
+                            }
+                        }
+                        localCursor.dispose();
+                    } else {
+                        if (topicId != 0) {
+                            localCursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT COUNT(mid) FROM media_topics WHERE uid = %d AND topic_id = %d AND type = %d LIMIT 1", dialogId, topicId, type));
+                        } else {
+                            localCursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT COUNT(mid) FROM media_v4 WHERE uid = %d AND type = %d LIMIT 1", dialogId, type));
+                        }
+                        localCount = localCursor.next() ? localCursor.intValue(0) : 0;
+                        localCursor.dispose();
+                    }
+                    processLoadedMediaCount(localCount, dialogId, topicId, type, classGuid, false, 0);
+                    return;
+                }
                 int count = -1;
                 int old = 0;
                 SQLiteCursor cursor;
@@ -5239,6 +5699,58 @@ public class MediaDataController extends BaseController {
         if (loading || !getUserConfig().suggestContacts) {
             return;
         }
+        if (isLocal() && !cache) {
+            if (!hints.isEmpty()) {
+                loading = false;
+                loaded = true;
+                getNotificationCenter().postNotificationName(NotificationCenter.reloadHints);
+                getNotificationCenter().postNotificationName(NotificationCenter.reloadInlineHints);
+                getNotificationCenter().postNotificationName(NotificationCenter.reloadGuestBotHints);
+                getNotificationCenter().postNotificationName(NotificationCenter.reloadWebappsHints);
+                return;
+            }
+            loading = true;
+            getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                ArrayList<TLRPC.TL_topPeer> hintsNew = new ArrayList<>();
+                try {
+                    long selfUserId = getUserConfig().getClientUserId();
+                    SQLiteCursor cursor = getMessagesStorage().getDatabase().queryFinalized(
+                            String.format(Locale.US, "SELECT did FROM dialogs WHERE did != %d ORDER BY date DESC LIMIT 20", selfUserId));
+                    double rating = 20;
+                    while (cursor.next()) {
+                        long did = cursor.longValue(0);
+                        TLRPC.TL_topPeer peer = new TLRPC.TL_topPeer();
+                        peer.rating = rating--;
+                        if (did > 0) {
+                            peer.peer = new TLRPC.TL_peerUser();
+                            peer.peer.user_id = did;
+                        } else {
+                            peer.peer = new TLRPC.TL_peerChat();
+                            peer.peer.chat_id = -did;
+                        }
+                        hintsNew.add(peer);
+                    }
+                    cursor.dispose();
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (hints.isEmpty()) {
+                        hints = hintsNew;
+                    }
+                    loading = false;
+                    loaded = true;
+                    getUserConfig().lastHintsSyncTime = (int) (System.currentTimeMillis() / 1000);
+                    getUserConfig().saveConfig(false);
+                    buildShortcuts();
+                    getNotificationCenter().postNotificationName(NotificationCenter.reloadHints);
+                    getNotificationCenter().postNotificationName(NotificationCenter.reloadInlineHints);
+                    getNotificationCenter().postNotificationName(NotificationCenter.reloadGuestBotHints);
+                    getNotificationCenter().postNotificationName(NotificationCenter.reloadWebappsHints);
+                });
+            });
+            return;
+        }
         if (cache) {
             if (loaded) {
                 return;
@@ -5540,9 +6052,11 @@ public class MediaDataController extends BaseController {
                 TLRPC.TL_contacts_resetTopPeerRating req = new TLRPC.TL_contacts_resetTopPeerRating();
                 req.category = new TLRPC.TL_topPeerCategoryBotsInline();
                 req.peer = getMessagesController().getInputPeer(dialogId);
-                getConnectionsManager().sendRequest(req, (response, error) -> {
+                if (!isLocal()) {
+                    getConnectionsManager().sendRequest(req, (response, error) -> {
 
-                });
+                    });
+                }
                 deletePeer(dialogId, guest ? TOP_PEER_TYPE_BOT_GUEST : TOP_PEER_TYPE_BOT_INLINE);
                 getNotificationCenter().postNotificationName(guest ? NotificationCenter.reloadGuestBotHints : NotificationCenter.reloadInlineHints);
                 return;
@@ -5557,9 +6071,11 @@ public class MediaDataController extends BaseController {
                 TLRPC.TL_contacts_resetTopPeerRating req = new TLRPC.TL_contacts_resetTopPeerRating();
                 req.category = new TLRPC.TL_topPeerCategoryBotsApp();
                 req.peer = getMessagesController().getInputPeer(dialogId);
-                getConnectionsManager().sendRequest(req, (response, error) -> {
+                if (!isLocal()) {
+                    getConnectionsManager().sendRequest(req, (response, error) -> {
 
-                });
+                    });
+                }
                 deletePeer(dialogId, 2);
                 getNotificationCenter().postNotificationName(NotificationCenter.reloadWebappsHints);
                 return;
@@ -5585,9 +6101,11 @@ public class MediaDataController extends BaseController {
                 req.category = new TLRPC.TL_topPeerCategoryCorrespondents();
                 req.peer = getMessagesController().getInputPeer(uid);
                 deletePeer(uid, 0);
-                getConnectionsManager().sendRequest(req, (response, error) -> {
+                if (!isLocal()) {
+                    getConnectionsManager().sendRequest(req, (response, error) -> {
 
-                });
+                    });
+                }
                 return;
             }
         }
@@ -6020,6 +6538,90 @@ public class MediaDataController extends BaseController {
             return;
         }
         loadingPinnedMessages.put(dialogId, true);
+        if (isLocal()) {
+            getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                ArrayList<Integer> ids = new ArrayList<>();
+                HashMap<Integer, MessageObject> messages = new HashMap<>();
+                int totalCount = 0;
+                try {
+                    SQLiteCursor cursor = getMessagesStorage().getDatabase().queryFinalized(
+                            String.format(Locale.US, "SELECT COUNT(mid) FROM chat_pinned_v2 WHERE uid = %d", dialogId));
+                    totalCount = cursor.next() ? cursor.intValue(0) : 0;
+                    cursor.dispose();
+                    if (maxId != 0) {
+                        cursor = getMessagesStorage().getDatabase().queryFinalized(
+                                String.format(Locale.US, "SELECT mid, data FROM chat_pinned_v2 WHERE uid = %d AND mid < %d ORDER BY mid DESC LIMIT 40", dialogId, maxId));
+                    } else {
+                        cursor = getMessagesStorage().getDatabase().queryFinalized(
+                                String.format(Locale.US, "SELECT mid, data FROM chat_pinned_v2 WHERE uid = %d ORDER BY mid DESC LIMIT 40", dialogId));
+                    }
+                    while (cursor.next()) {
+                        int mid = cursor.intValue(0);
+                        ids.add(mid);
+                        if (!cursor.isNull(1)) {
+                            NativeByteBuffer data = cursor.byteBufferValue(1);
+                            if (data != null) {
+                                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                if (message != null) {
+                                    message.readAttachPath(data, getUserConfig().clientUserId);
+                                    message.id = mid;
+                                    message.dialog_id = dialogId;
+                                    messages.put(mid, new MessageObject(currentAccount, message, false, false));
+                                }
+                                data.reuse();
+                            }
+                        }
+                    }
+                    cursor.dispose();
+                    if (ids.isEmpty() && maxId == 0) {
+                        if (DialogObject.isChatDialog(dialogId)) {
+                            cursor = getMessagesStorage().getDatabase().queryFinalized(
+                                    String.format(Locale.US, "SELECT pinned FROM chat_settings_v2 WHERE uid = %d", -dialogId));
+                        } else {
+                            cursor = getMessagesStorage().getDatabase().queryFinalized(
+                                    String.format(Locale.US, "SELECT pinned FROM user_settings WHERE uid = %d", dialogId));
+                        }
+                        if (cursor.next() && cursor.intValue(0) != 0) {
+                            ids.add(cursor.intValue(0));
+                            totalCount = Math.max(totalCount, 1);
+                        }
+                        cursor.dispose();
+                    }
+                    for (int i = 0; i < ids.size(); i++) {
+                        int mid = ids.get(i);
+                        if (!messages.containsKey(mid)) {
+                            cursor = getMessagesStorage().getDatabase().queryFinalized(
+                                    String.format(Locale.US, "SELECT data, date FROM messages_v2 WHERE mid = %d AND uid = %d", mid, dialogId));
+                            if (cursor.next() && !cursor.isNull(0)) {
+                                NativeByteBuffer data = cursor.byteBufferValue(0);
+                                if (data != null) {
+                                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                    if (message != null) {
+                                        message.readAttachPath(data, getUserConfig().clientUserId);
+                                        message.id = mid;
+                                        message.date = cursor.intValue(1);
+                                        message.dialog_id = dialogId;
+                                        messages.put(mid, new MessageObject(currentAccount, message, false, false));
+                                    }
+                                    data.reuse();
+                                }
+                            }
+                            cursor.dispose();
+                        }
+                    }
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+                if (fallback != 0 && ids.isEmpty()) {
+                    ids.add(fallback);
+                    totalCount = Math.max(totalCount, 1);
+                }
+                boolean endReached = ids.size() < 40;
+                getMessagesStorage().updatePinnedMessages(dialogId, ids, true, Math.max(totalCount, ids.size()), maxId, endReached, messages);
+                AndroidUtilities.runOnUIThread(() -> loadingPinnedMessages.remove(dialogId));
+            });
+            return;
+        }
         TLRPC.TL_messages_search req = new TLRPC.TL_messages_search();
         req.peer = getMessagesController().getInputPeer(dialogId);
         req.limit = 40;
@@ -6144,7 +6746,9 @@ public class MediaDataController extends BaseController {
                 cursor.dispose();
             }
 
-            if (!midsCopy.isEmpty()) {
+            if (!midsCopy.isEmpty() && isLocal()) {
+                getMessagesStorage().updatePinnedMessages(dialogId, midsCopy, false, -1, 0, false, null);
+            } else if (!midsCopy.isEmpty()) {
                 if (channelId != 0) {
                     TLRPC.TL_channels_getMessages req = new TLRPC.TL_channels_getMessages();
                     req.channel = getMessagesController().getInputChannel(channelId);
@@ -6558,13 +7162,22 @@ public class MediaDataController extends BaseController {
             getMessagesStorage().getStorageQueue().postRunnable(() -> {
                 Timer.done(t4);
                 try {
-                    getMessagesController().getStoriesController().fillMessagesWithStories(finalMessagesWithUnknownStories, () -> {
+                    if (isLocal()) {
+                        // 本地动态引用不查服务器，计数自收尾防 callback 永不跑。
                         if (requestsCount.decrementAndGet() == 0) {
                             if (callback != null) {
                                 AndroidUtilities.runOnUIThread(callback);
                             }
                         }
-                    }, classGuid, logLogger);
+                    } else {
+                        getMessagesController().getStoriesController().fillMessagesWithStories(finalMessagesWithUnknownStories, () -> {
+                            if (requestsCount.decrementAndGet() == 0) {
+                                if (callback != null) {
+                                    AndroidUtilities.runOnUIThread(callback);
+                                }
+                            }
+                        }, classGuid, logLogger);
+                    }
                     if (replyMessageOwners.isEmpty()) {
                         Timer.log(logLogger, "loadReplyMessagesForMessages: empty replyMessageOwners");
                         if (requestsCount.decrementAndGet() == 0) {
@@ -6652,7 +7265,67 @@ public class MediaDataController extends BaseController {
                     }
                     broadcastReplyMessages(result, replyMessageOwners, users, chats, dialogId, true);
 
-                    if (!dialogReplyMessagesIds.isEmpty()) {
+                    if (!dialogReplyMessagesIds.isEmpty() && isLocal()) {
+                        Timer.done(t5);
+                        ArrayList<Integer> missingIds = new ArrayList<>();
+                        for (int a = 0, N = dialogReplyMessagesIds.size(); a < N; a++) {
+                            ArrayList<Integer> channelIds = dialogReplyMessagesIds.valueAt(a);
+                            for (int i = 0; i < channelIds.size(); i++) {
+                                if (!missingIds.contains(channelIds.get(i))) {
+                                    missingIds.add(channelIds.get(i));
+                                }
+                            }
+                        }
+                        ArrayList<TLRPC.Message> localResult = new ArrayList<>();
+                        ArrayList<TLRPC.User> localUsers = new ArrayList<>();
+                        ArrayList<TLRPC.Chat> localChats = new ArrayList<>();
+                        ArrayList<Long> localUsersToLoad = new ArrayList<>();
+                        ArrayList<Long> localChatsToLoad = new ArrayList<>();
+                        if (!missingIds.isEmpty()) {
+                            for (int i = 0; i < 2; i++) {
+                                if (i == 1 && !scheduled) {
+                                    continue;
+                                }
+                                SQLiteCursor cursor;
+                                if (i == 1) {
+                                    cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT data, mid, date FROM scheduled_messages_v2 WHERE mid IN(%s) AND uid = %d", TextUtils.join(",", missingIds), dialogId));
+                                } else {
+                                    cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT data, mid, date FROM messages_v2 WHERE mid IN(%s) AND uid = %d", TextUtils.join(",", missingIds), dialogId));
+                                }
+                                while (cursor.next()) {
+                                    if (!cursor.isNull(0)) {
+                                        NativeByteBuffer data = cursor.byteBufferValue(0);
+                                        if (data != null) {
+                                            TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                            if (message != null) {
+                                                message.readAttachPath(data, getUserConfig().clientUserId);
+                                                message.id = cursor.intValue(1);
+                                                message.date = cursor.intValue(2);
+                                                message.dialog_id = dialogId;
+                                                MessagesStorage.addUsersAndChatsFromMessage(message, localUsersToLoad, localChatsToLoad, null);
+                                                localResult.add(message);
+                                            }
+                                            data.reuse();
+                                        }
+                                    }
+                                }
+                                cursor.dispose();
+                            }
+                        }
+                        if (!localUsersToLoad.isEmpty()) {
+                            getMessagesStorage().getUsersInternal(localUsersToLoad, localUsers);
+                        }
+                        if (!localChatsToLoad.isEmpty()) {
+                            getMessagesStorage().getChatsInternal(TextUtils.join(",", localChatsToLoad), localChats);
+                        }
+                        broadcastReplyMessages(localResult, replyMessageOwners, localUsers, localChats, dialogId, true);
+                        saveReplyMessages(replyMessageOwners, localResult, scheduled);
+                        if (requestsCount.decrementAndGet() == 0) {
+                            if (callback != null) {
+                                AndroidUtilities.runOnUIThread(callback);
+                            }
+                        }
+                    } else if (!dialogReplyMessagesIds.isEmpty()) {
                         Timer.done(t5);
                         for (int a = 0, N = dialogReplyMessagesIds.size(); a < N; a++) {
                             long channelId = dialogReplyMessagesIds.keyAt(a);
@@ -8511,7 +9184,7 @@ public class MediaDataController extends BaseController {
                                 }
                             }
                             cursor.dispose();
-                            if (message == null) {
+                            if (message == null && !isLocal()) {
                                 if (channelId != 0) {
                                     TLRPC.TL_channels_getMessages req = new TLRPC.TL_channels_getMessages();
                                     req.channel = getMessagesController().getInputChannel(channelId);
@@ -8972,6 +9645,10 @@ public class MediaDataController extends BaseController {
                 }
             }
         }
+        if (isLocal()) {
+            ringtoneDataStore.addTone(document);
+            return true;
+        }
         TL_account.saveRingtone saveRingtone = new TL_account.saveRingtone();
         saveRingtone.id = new TLRPC.TL_inputDocument();
         saveRingtone.id.id = document.id;
@@ -8990,6 +9667,11 @@ public class MediaDataController extends BaseController {
     }
 
     public void preloadPremiumPreviewStickers() {
+        if (isLocal()) {
+            previewStickersLoading = false;
+            getNotificationCenter().postNotificationName(NotificationCenter.premiumStickersPreviewLoaded);
+            return;
+        }
         if (previewStickersLoading || !premiumPreviewStickers.isEmpty()) {
             for (int i = 0; i < Math.min(premiumPreviewStickers.size(), 3); i++) {
                 TLRPC.Document document = premiumPreviewStickers.get(i == 2 ? premiumPreviewStickers.size() - 1 : i);
@@ -9119,6 +9801,16 @@ public class MediaDataController extends BaseController {
     }
     public void fetchNewEmojiKeywords(String[] langCodes, boolean doNotFetchTwice) {
         if (langCodes == null) {
+            return;
+        }
+        if (isLocal()) {
+            for (int a = 0; a < langCodes.length; a++) {
+                if (!TextUtils.isEmpty(langCodes[a])) {
+                    fetchedEmoji.add(langCodes[a]);
+                    currentFetchingEmoji.remove(langCodes[a]);
+                }
+            }
+            getNotificationCenter().postNotificationName(NotificationCenter.emojiKeywordsLoaded);
             return;
         }
         for (int a = 0; a < langCodes.length; a++) {
@@ -9906,7 +10598,25 @@ public class MediaDataController extends BaseController {
                 }
                 emojiStatusesFromCacheFetched[type] = true;
                 emojiStatusesFetching[type] = false;
-                if (done) {
+                if (!done && isLocal()) {
+                    ArrayList<TLRPC.EmojiStatus> statuses = new ArrayList<>();
+                    ArrayList<Long> docIds = type == 0 ? new ArrayList<>()
+                            : LocalMode.getInstance(currentAccount).getLocalIconDocumentIds(60);
+                    for (int i = 0; i < docIds.size(); i++) {
+                        TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
+                        status.document_id = docIds.get(i);
+                        statuses.add(status);
+                    }
+                    emojiStatuses[type] = statuses;
+                    emojiStatusesHash[type] = 1;
+                    TL_account.TL_emojiStatuses response = new TL_account.TL_emojiStatuses();
+                    response.hash = 1;
+                    response.statuses = statuses;
+                    updateEmojiStatuses(type, response);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        getNotificationCenter().postNotificationName(NotificationCenter.recentEmojiStatusesUpdate);
+                    });
+                } else if (done) {
                     AndroidUtilities.runOnUIThread(() -> {
                         getNotificationCenter().postNotificationName(NotificationCenter.recentEmojiStatusesUpdate);
                     });
@@ -9914,6 +10624,8 @@ public class MediaDataController extends BaseController {
                     fetchEmojiStatuses(type, false);
                 }
             });
+        } else if (isLocal()) {
+            fetchEmojiStatuses(type, true);
         } else {
             TLObject req;
             if (type == 0) {
@@ -9981,6 +10693,9 @@ public class MediaDataController extends BaseController {
         recentReactions.clear();
         SharedPreferences recentReactionsPref = ApplicationLoader.applicationContext.getSharedPreferences("recent_reactions_" + currentAccount, Context.MODE_PRIVATE);
         recentReactionsPref.edit().clear().apply();
+        if (isLocal()) {
+            return;
+        }
         TLRPC.TL_messages_clearRecentReactions clearRecentReaction = new TLRPC.TL_messages_clearRecentReactions();
         ConnectionsManager.getInstance(currentAccount).sendRequest(clearRecentReaction, new RequestDelegate() {
             @Override
@@ -10008,7 +10723,10 @@ public class MediaDataController extends BaseController {
         loadingRecentReactions = true;
         loadedRecentReactions = true;
 
-        boolean loadFromServer = true;
+        boolean loadFromServer = !isLocal();
+        if (!loadFromServer) {
+            loadingRecentReactions = false;
+        }
 
         if (loadFromServer) {
             boolean[] loaded = new boolean[2];
@@ -10076,7 +10794,11 @@ public class MediaDataController extends BaseController {
         loadingSavedReactions = true;
         loadedSavedReactions = true;
 
-        boolean loadFromServer = true;
+        boolean loadFromServer = !isLocal();
+        if (!loadFromServer) {
+            loadingSavedReactions = false;
+            getNotificationCenter().postNotificationName(NotificationCenter.savedReactionTagsUpdate, 0L);
+        }
         if (loadFromServer) {
             TLRPC.TL_messages_getDefaultTagReactions recentReactionsRequest = new TLRPC.TL_messages_getDefaultTagReactions();
             recentReactionsRequest.hash = savedReactionsPref.getLong("hash", 0);
@@ -10163,7 +10885,16 @@ public class MediaDataController extends BaseController {
             }
         }
 
-        if (emojiList == null || (System.currentTimeMillis() - lastCheckTime) > 24 * 60 * 60 * 1000 || BuildVars.DEBUG_PRIVATE_VERSION) {
+        if (isLocal()) {
+            if (emojiList == null) {
+                emojiList = buildLocalEmojiList();
+                if (profile) {
+                    profileAvatarConstructorDefault = emojiList;
+                } else {
+                    groupAvatarConstructorDefault = emojiList;
+                }
+            }
+        } else if (emojiList == null || (System.currentTimeMillis() - lastCheckTime) > 24 * 60 * 60 * 1000 || BuildVars.DEBUG_PRIVATE_VERSION) {
             TL_account.getDefaultProfilePhotoEmojis req = new TL_account.getDefaultProfilePhotoEmojis();
             if (emojiList != null) {
                 req.hash = emojiList.hash;
@@ -10206,7 +10937,12 @@ public class MediaDataController extends BaseController {
             }
         }
 
-        if (emojiList == null || (System.currentTimeMillis() - lastCheckTime) > 24 * 60 * 60 * 1000 || BuildVars.DEBUG_PRIVATE_VERSION) {
+        if (isLocal()) {
+            if (emojiList == null) {
+                emojiList = buildLocalEmojiList();
+                replyIconsDefault = emojiList;
+            }
+        } else if (emojiList == null || (System.currentTimeMillis() - lastCheckTime) > 24 * 60 * 60 * 1000 || BuildVars.DEBUG_PRIVATE_VERSION) {
             TL_account.getDefaultBackgroundEmojis req = new TL_account.getDefaultBackgroundEmojis();
             if (emojiList != null) {
                 req.hash = emojiList.hash;
@@ -10244,7 +10980,12 @@ public class MediaDataController extends BaseController {
             }
         }
 
-        if (emojiList == null || (System.currentTimeMillis() - lastCheckTime) > 24 * 60 * 60 * 1000) {
+        if (isLocal()) {
+            if (emojiList == null) {
+                emojiList = buildLocalEmojiList();
+                restrictedStatusEmojis = emojiList;
+            }
+        } else if (emojiList == null || (System.currentTimeMillis() - lastCheckTime) > 24 * 60 * 60 * 1000) {
             TL_account.getChannelRestrictedStatusEmojis req = new TL_account.getChannelRestrictedStatusEmojis();
             if (emojiList != null) {
                 req.hash = emojiList.hash;
@@ -10438,6 +11179,56 @@ public class MediaDataController extends BaseController {
     }
     public SearchStickersKey searchStickers(boolean emojis, String lang_code, String q, Utilities.Callback<ArrayList<TLRPC.Document>> whenDone, boolean next) {
         if (whenDone == null) return null;
+        if (isLocal()) {
+            SearchStickersKey localKey = new SearchStickersKey(emojis, lang_code, q);
+            ArrayList<TLRPC.Document> result = new ArrayList<>();
+            String query = q != null ? q.trim() : "";
+            ArrayList<TLRPC.TL_messages_stickerSet> sets = new ArrayList<>();
+            int type = emojis ? TYPE_EMOJIPACKS : TYPE_IMAGE;
+            if (type < stickerSets.length) {
+                sets.addAll(stickerSets[type]);
+            }
+            ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+            for (int i = 0; i < seedSets.size(); i++) {
+                if (seedSets.get(i).set.emojis == emojis) {
+                    boolean present = false;
+                    for (int j = 0; j < sets.size(); j++) {
+                        if (sets.get(j).set.id == seedSets.get(i).set.id) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        sets.add(seedSets.get(i));
+                    }
+                }
+            }
+            for (int i = 0; i < sets.size() && result.size() < 100; i++) {
+                TLRPC.TL_messages_stickerSet set = sets.get(i);
+                HashMap<Long, TLRPC.Document> documentsById = new HashMap<>();
+                for (int j = 0; j < set.documents.size(); j++) {
+                    documentsById.put(set.documents.get(j).id, set.documents.get(j));
+                }
+                for (int j = 0; j < set.packs.size() && result.size() < 100; j++) {
+                    TLRPC.TL_stickerPack pack = set.packs.get(j);
+                    if (query.length() == 0 || pack.emoticon != null && (pack.emoticon.contains(query) || query.contains(pack.emoticon))
+                            || set.set.title != null && set.set.title.toLowerCase().contains(query.toLowerCase())) {
+                        for (int k = 0; k < pack.documents.size() && result.size() < 100; k++) {
+                            TLRPC.Document document = documentsById.get(pack.documents.get(k));
+                            if (document != null && !result.contains(document)) {
+                                result.add(document);
+                            }
+                        }
+                    }
+                }
+            }
+            SearchStickersResult localResult = new SearchStickersResult();
+            localResult.documents.addAll(result);
+            localResult.next_offset = null;
+            searchStickerResults.put(localKey, localResult);
+            whenDone.run(result);
+            return localKey;
+        }
         final SearchStickersKey key = new SearchStickersKey(emojis, lang_code, q);
         SearchStickersResult cached = searchStickerResults.get(key);
         if ((cached == null || cached.next_offset != null && next) && !loadingSearchStickersKeys.containsKey(key)) {
@@ -10486,6 +11277,47 @@ public class MediaDataController extends BaseController {
     }
 
     public void searchStickerSets(boolean emojis, String query, Utilities.Callback<ArrayList<TLRPC.StickerSetCovered>> callback) {
+        if (isLocal()) {
+            ArrayList<TLRPC.StickerSetCovered> result = new ArrayList<>();
+            String q = query != null ? query.trim().toLowerCase() : "";
+            ArrayList<TLRPC.TL_messages_stickerSet> sets = new ArrayList<>();
+            int type = emojis ? TYPE_EMOJIPACKS : TYPE_IMAGE;
+            if (type < stickerSets.length) {
+                sets.addAll(stickerSets[type]);
+            }
+            ArrayList<TLRPC.TL_messages_stickerSet> seedSets = LocalMode.getInstance(currentAccount).buildLocalStickerSets();
+            for (int i = 0; i < seedSets.size(); i++) {
+                if (seedSets.get(i).set.emojis == emojis) {
+                    boolean present = false;
+                    for (int j = 0; j < sets.size(); j++) {
+                        if (sets.get(j).set.id == seedSets.get(i).set.id) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        sets.add(seedSets.get(i));
+                    }
+                }
+            }
+            for (int i = 0; i < sets.size(); i++) {
+                TLRPC.TL_messages_stickerSet set = sets.get(i);
+                if (q.length() == 0 || set.set.title != null && set.set.title.toLowerCase().contains(q)
+                        || set.set.short_name != null && set.set.short_name.toLowerCase().contains(q)) {
+                    TLRPC.TL_stickerSetCovered covered = new TLRPC.TL_stickerSetCovered();
+                    covered.set = set.set;
+                    for (int j = 0; j < set.documents.size() && j < 5; j++) {
+                        covered.covers.add(set.documents.get(j));
+                    }
+                    if (!set.documents.isEmpty()) {
+                        covered.cover = set.documents.get(0);
+                    }
+                    result.add(covered);
+                }
+            }
+            callback.run(result);
+            return;
+        }
         TLMethod<TLRPC.messages_FoundStickerSets> r;
         if (emojis) {
             TLRPC.TL_messages_searchEmojiStickerSets req = new TLRPC.TL_messages_searchEmojiStickerSets();
