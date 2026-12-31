@@ -4002,6 +4002,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                         onCallClicked(true);
                         break;
                     case ProfileActionsView.KEY_STORY:
+                        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                            BulletinFactory.of(ProfileActivity.this).createErrorBulletin("本地模式暂不支持发布动态").show();
+                            break;
+                        }
                         getMessagesController().getMainSettings().edit().putBoolean("story_keep", true).apply();
                         final AlertDialog progressDialog = new AlertDialog(getContext(), AlertDialog.ALERT_TYPE_SPINNER, resourcesProvider);
                         progressDialog.showDelayed(200);
@@ -6362,6 +6366,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     }
 
     private void checkCanSendStoryForPosting() {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            return;
+        }
         TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(chatId);
         if (!ChatObject.isBoostSupported(chat)) {
             return;
