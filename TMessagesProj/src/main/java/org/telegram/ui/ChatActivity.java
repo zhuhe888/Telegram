@@ -47398,7 +47398,7 @@ public class ChatActivity extends BaseFragment implements
             icons.add(R.drawable.msg_edit);
             items.add("修改发送时间");
             options.add(OPTION_LOCAL_RETIME);
-            icons.add(R.drawable.msg_schedule);
+            icons.add(R.drawable.msg_calendar);
         }
     }
 
