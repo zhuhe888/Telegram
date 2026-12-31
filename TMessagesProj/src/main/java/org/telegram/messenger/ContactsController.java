@@ -1509,7 +1509,8 @@ public class ContactsController extends BaseController {
         synchronized (loadContactsSync) {
             loadingContacts = true;
         }
-        if (fromCache) {
+        // 本地模式联系人只读本地 DB，不等 getContacts 回调（loadingContacts 不残留）。
+        if (fromCache || getUserConfig().isLocalMode()) {
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("load contacts from cache");
             }
@@ -1586,7 +1587,7 @@ public class ContactsController extends BaseController {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("done loading contacts");
                 }
-                if (from == 1 && (contactsArr.isEmpty() || Math.abs(System.currentTimeMillis() / 1000 - getUserConfig().lastContactsSyncTime) >= 24 * 60 * 60)) {
+                if (!getUserConfig().isLocalMode() && from == 1 && (contactsArr.isEmpty() || Math.abs(System.currentTimeMillis() / 1000 - getUserConfig().lastContactsSyncTime) >= 24 * 60 * 60)) {
                     loadContacts(false, getContactsHash(contactsArr));
                     if (contactsArr.isEmpty()) {
                         AndroidUtilities.runOnUIThread(() -> {
