@@ -117,6 +117,17 @@ public class SearchAdapterHelper {
             ConnectionsManager.getInstance(currentAccount).cancelRequest(reqId, true);
         }
         pendingRequestIds.clear();
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && query != null) {
+            groupSearch.clear();
+            groupSearchMap.clear();
+            globalSearch.clear();
+            globalSearchMap.clear();
+            localServerSearch.clear();
+            if (localSearchResults != null) mergeResults(localSearchResults, localRecentResults);
+            delegate.onDataSetChanged(searchId);
+            if (onEnd != null) onEnd.run();
+            return;
+        }
         if (query == null) {
             groupSearch.clear();
             groupSearchMap.clear();
