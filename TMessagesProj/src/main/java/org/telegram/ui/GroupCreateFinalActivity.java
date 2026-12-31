@@ -88,6 +88,8 @@ public class GroupCreateFinalActivity extends BaseFragment implements Notificati
     private EditTextEmoji editText;
     private BackupImageView avatarImage;
     private View avatarOverlay;
+    // 本地离线模式（phase2）：建群时选的头像 Uri，建完后应用到群上。
+    private android.net.Uri localGroupAvatarUri;
     private RLottieImageView avatarEditor;
     private AnimatorSet avatarAnimation;
     private RadialProgressView avatarProgressView;
@@ -523,6 +525,17 @@ public class GroupCreateFinalActivity extends BaseFragment implements Notificati
         };
         editTextContainer.addView(avatarOverlay, LayoutHelper.createFrame(64, 64, Gravity.TOP | (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT), LocaleController.isRTL ? 0 : 16, 16, LocaleController.isRTL ? 16 : 0, 16));
         avatarOverlay.setOnClickListener(view -> {
+            if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                // 本地离线模式（phase2）：原生选图走上传链，离线必卡；
+                // 改走本地选图，Uri 先存下，建群完成后应用为群头像。
+                LocalMode.getInstance(currentAccount).startAvatarPick(this, 2, 0, uri -> {
+                    localGroupAvatarUri = uri;
+                    if (getParentActivity() != null) {
+                        android.widget.Toast.makeText(getParentActivity(), "群头像已选", android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                }, null);
+                return;
+            }
             imageUpdater.openMenu(avatar != null, () -> {
                 avatar = null;
                 avatarBig = null;
@@ -690,6 +703,11 @@ public class GroupCreateFinalActivity extends BaseFragment implements Notificati
                     // 本地离线模式（§5.2）：换成本地落盘，再手动发 chatDidCreated，
                     // 本页观察者收到后自动进群聊页并关页，原生流程原样复用。
                     long chatId = LocalMode.getInstance(currentAccount).createLocalGroup(editText.getText().toString(), selectedContacts);
+                    if (localGroupAvatarUri != null) {
+                        // phase2：建时选的头像应用到新群（chatId 为正的群 id）。
+                        LocalMode.getInstance(currentAccount).setChatAvatarFromUri(chatId, localGroupAvatarUri);
+                        localGroupAvatarUri = null;
+                    }
                     NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.chatDidCreated, chatId);
                 } else {
                     reqId = getMessagesController().createChat(editText.getText().toString(), selectedContacts, null, chatType, forImport, currentGroupCreateLocation, currentGroupCreateAddress, ttlPeriod, GroupCreateFinalActivity.this);
@@ -820,6 +838,11 @@ public class GroupCreateFinalActivity extends BaseFragment implements Notificati
 
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+        // 本地离线模式（phase2）：建群选头像的回传先于 imageUpdater 处理。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()
+                && LocalMode.getInstance(currentAccount).handleAvatarActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
         imageUpdater.onActivityResult(requestCode, resultCode, data);
     }
 
