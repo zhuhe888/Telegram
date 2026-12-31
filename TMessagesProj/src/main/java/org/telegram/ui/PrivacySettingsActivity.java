@@ -188,8 +188,15 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
     public boolean onFragmentCreate() {
         super.onFragmentCreate();
 
-        getContactsController().loadPrivacySettings();
-        getMessagesController().getBlockedPeers(true);
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            // impl4 B-29: local defaults instead of loading skeletons.
+            currentPassword = new TL_account.Password();
+            currentPasskeys = new java.util.ArrayList<>();
+            getMessagesController().totalBlockedCount = getMessagesController().blockePeers.size();
+        } else {
+            getContactsController().loadPrivacySettings();
+            getMessagesController().getBlockedPeers(true);
+        }
         currentSync = newSync = getUserConfig().syncContacts;
         currentSuggest = newSuggest = getUserConfig().suggestContacts;
         TLRPC.GlobalPrivacySettings privacySettings = getContactsController().getGlobalPrivacySettings();
@@ -200,8 +207,10 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         }
 
         updateRows();
-        loadPasswordSettings();
-        loadPasskeys();
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            loadPasswordSettings();
+            loadPasskeys();
+        }
 
         getNotificationCenter().addWeakObserver(this, NotificationCenter.privacyRulesUpdated);
         getNotificationCenter().addWeakObserver(this, NotificationCenter.blockedUsersDidLoad);
@@ -396,6 +405,12 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                             value = 548;
                         } else if (which == 5) {
                             value = 730;
+                        }
+                        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                            getContactsController().setDeleteAccountTTL(value);
+                            deleteAccountUpdate = true;
+                            if (listAdapter != null) listAdapter.notifyDataSetChanged();
+                            return;
                         }
                         final AlertDialog progressDialog = new AlertDialog(getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
                         progressDialog.setCanCancel(false);
@@ -1102,7 +1117,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                     if (position == webSessionsRow) {
                         textCell.setText(getString("WebSessionsTitle", R.string.WebSessionsTitle), false);
                     } else if (position == phoneNumberRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_PHONE)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_PHONE)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1110,7 +1125,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString("PrivacyPhone", R.string.PrivacyPhone), value, true);
                     } else if (position == lastSeenRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_LASTSEEN)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_LASTSEEN)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1118,7 +1133,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString("PrivacyLastSeen", R.string.PrivacyLastSeen), value, true);
                     } else if (position == groupsRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_INVITE)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_INVITE)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1126,7 +1141,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString(R.string.PrivacyInvites), value, false);
                     } else if (position == callsRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_CALLS)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_CALLS)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1134,7 +1149,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString("Calls", R.string.Calls), value, true);
                     } else if (position == profilePhotoRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_PHOTO)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_PHOTO)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1142,7 +1157,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString("PrivacyProfilePhoto", R.string.PrivacyProfilePhoto), value, true);
                     } else if (position == bioRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_BIO)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_BIO)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1150,7 +1165,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString("PrivacyBio", R.string.PrivacyBio), value, true);
                     } else if (position == musicRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_MUSIC)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_MUSIC)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1158,7 +1173,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString(R.string.PrivacyMusic), value, true);
                     } else if (position == birthdayRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_BIRTHDAY)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_BIRTHDAY)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1166,7 +1181,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString(R.string.PrivacyBirthday), value, true);
                     } else if (position == giftsRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_GIFTS)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_GIFTS)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1174,7 +1189,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString(R.string.PrivacyGifts), value, true);
                     } else if (position == forwardsRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_FORWARDS)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_FORWARDS)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else {
@@ -1182,7 +1197,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         }
                         textCell.setTextAndValue(getString("PrivacyForwards", R.string.PrivacyForwards), value, true);
                     } else if (position == voicesRow) {
-                        if (getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_VOICE_MESSAGES)) {
+                        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount) && getContactsController().getLoadingPrivacyInfo(ContactsController.PRIVACY_RULES_TYPE_VOICE_MESSAGES)) {
                             showLoading = true;
                             loadingLen = 30;
                         } else if (!getUserConfig().isPremium()) {
@@ -1312,7 +1327,9 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                     textCell2.setPrioritizeTitleOverValue(false);
                     if (position == autoDeleteMesages) {
                         int ttl = getUserConfig().getGlobalTTl();
-                        if (ttl == -1) {
+                        if (ttl == -1 && org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                            value = getString("PasswordOff", R.string.PasswordOff);
+                        } else if (ttl == -1) {
                             showLoading = true;
                         } else if (ttl > 0) {
                             value = LocaleController.formatTTLString(ttl * 60);
