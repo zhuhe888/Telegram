@@ -37,6 +37,7 @@ import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.messenger.voip.Instance;
 import org.telegram.messenger.voip.VoIPService;
 import org.telegram.tgnet.ConnectionsManager;
@@ -75,6 +76,17 @@ public class VoIPHelper {
 	private static final int VOIP_SUPPORT_ID = 4244000;
 
 	public static void startCall(TLRPC.User user, boolean videoCall, boolean canVideoCall, final Activity activity, TLRPC.UserFull userFull, AccountInstance accountInstance) {
+		// impl3 VoIP 总闸：本地模式全部通话入口转选时长落记录，堵真通话界面
+		// （含通话记录长按回拨、资料页手机号行、权限回调续拨、深链选人拨号）。
+		int localAccount = accountInstance != null ? accountInstance.getCurrentAccount() : UserConfig.selectedAccount;
+		if (LocalMode.isLocalMode(localAccount)) {
+			if (user != null) {
+				LocalMode.getInstance(localAccount).showCallDurationDialog(activity, user.id, videoCall);
+			} else {
+				LocalMode.getInstance(localAccount).showLocalUnavailable(activity);
+			}
+			return;
+		}
 		if (accountInstance == null ? MessagesController.getInstance(UserConfig.selectedAccount).isFrozen() : accountInstance.getMessagesController().isFrozen()) {
 			AccountFrozenAlert.show(accountInstance == null ? UserConfig.selectedAccount : accountInstance.getCurrentAccount());
 			return;
@@ -128,6 +140,16 @@ public class VoIPHelper {
 
 	public static void startCall(TLRPC.Chat chat, TLRPC.InputPeer peer, String hash, boolean createCall, Boolean checkJoiner, Activity activity, BaseFragment fragment, AccountInstance accountInstance) {
 		if (activity == null) {
+			return;
+		}
+		// impl3 VoIP 总闸：群语音聊天转选时长落 GroupCall 记录。
+		int localAccount = accountInstance != null ? accountInstance.getCurrentAccount() : UserConfig.selectedAccount;
+		if (LocalMode.isLocalMode(localAccount)) {
+			if (chat != null) {
+				LocalMode.getInstance(localAccount).showCallDurationDialog(activity, -chat.id, false);
+			} else {
+				LocalMode.getInstance(localAccount).showLocalUnavailable(activity);
+			}
 			return;
 		}
 		if (ConnectionsManager.getInstance(UserConfig.selectedAccount).getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
@@ -252,6 +274,11 @@ public class VoIPHelper {
 	}
 	public static void joinConference(Activity activity, int account, TLRPC.InputGroupCall inputGroupCall, boolean videoCall, TLRPC.GroupCall preloadedCall, HashSet<Long> inviteUsers) {
 		if (activity == null) {
+			return;
+		}
+		// impl3 VoIP 总闸：会议通话无 dialog 上下文，本地提示收尾，不进真 VoIP。
+		if (LocalMode.isLocalMode(account)) {
+			LocalMode.getInstance(account).showLocalUnavailable(activity);
 			return;
 		}
 
@@ -820,6 +847,16 @@ public class VoIPHelper {
 
     public static void showGroupCallAlert(BaseFragment fragment, TLRPC.Chat currentChat, TLRPC.InputPeer peer, boolean recreate, AccountInstance accountInstance) {
 		if (fragment == null || fragment.getParentActivity() == null) {
+			return;
+		}
+		// impl3 VoIP 总闸：群通话横幅/入口转选时长落记录（checkFewUsers 也不走）。
+		int localAccount = accountInstance != null ? accountInstance.getCurrentAccount() : UserConfig.selectedAccount;
+		if (LocalMode.isLocalMode(localAccount)) {
+			if (currentChat != null) {
+				LocalMode.getInstance(localAccount).showCallDurationDialog(fragment, -currentChat.id, false);
+			} else {
+				LocalMode.getInstance(localAccount).showLocalUnavailable(fragment);
+			}
 			return;
 		}
 		JoinCallAlert.checkFewUsers(fragment.getParentActivity(), -currentChat.id, accountInstance, param -> startCall(currentChat, peer, null, true, fragment.getParentActivity(), fragment, accountInstance));
