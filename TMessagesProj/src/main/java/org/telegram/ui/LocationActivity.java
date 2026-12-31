@@ -492,7 +492,7 @@ public class LocationActivity extends BaseFragment implements NotificationCenter
         } else {
             simpleActionBar.setTitle(getString(R.string.ShareLocation));
 
-            if (locationType != LOCATION_TYPE_GROUP) {
+            if (locationType != LOCATION_TYPE_GROUP && !org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
                 searchItem = menu.addItem(0, R.drawable.outline_header_search).setIsSearchField(true).setActionBarMenuItemSearchListener(new ActionBarMenuItem.ActionBarMenuItemSearchListener() {
                     @Override
                     public void onSearchExpand() {
