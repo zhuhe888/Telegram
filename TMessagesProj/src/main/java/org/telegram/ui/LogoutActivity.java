@@ -33,6 +33,7 @@ import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -78,7 +79,10 @@ public class LogoutActivity extends BaseFragment {
 
         rowCount = 0;
         alternativeHeaderRow = rowCount++;
-        if (UserConfig.getActivatedAccountsCount() < UserConfig.MAX_ACCOUNT_COUNT) {
+        // impl3：本地模式隐藏添加账号（真登录页等验证码）与退出登录
+        // （performLogout 清内存致列表空白），账号与数据都不动。
+        boolean localMode = LocalMode.isLocalMode(currentAccount);
+        if (!localMode && UserConfig.getActivatedAccountsCount() < UserConfig.MAX_ACCOUNT_COUNT) {
             addAccountRow = rowCount++;
         } else {
             addAccountRow = -1;
@@ -92,8 +96,13 @@ public class LogoutActivity extends BaseFragment {
         phoneRow = rowCount++;
         supportRow = rowCount++;
         alternativeSectionRow = rowCount++;
-        logoutRow = rowCount++;
-        logoutSectionRow = rowCount++;
+        if (localMode) {
+            logoutRow = -1;
+            logoutSectionRow = -1;
+        } else {
+            logoutRow = rowCount++;
+            logoutSectionRow = rowCount++;
+        }
 
         return true;
     }
@@ -198,6 +207,11 @@ public class LogoutActivity extends BaseFragment {
     }
 
     public void showLogOutDialog() {
+        // impl3：本地模式退出入口已隐藏，此处兜底拦截直达调用。
+        if (LocalMode.isLocalMode(currentAccount)) {
+            LocalMode.getInstance(currentAccount).showLocalUnavailable(this);
+            return;
+        }
         final AlertDialog progressDialog = new AlertDialog(getContext(), AlertDialog.ALERT_TYPE_SPINNER);
         progressDialog.showDelayed(500);
         GramWallet.ensureLocalWalletBalances(currentAccount, () -> {
