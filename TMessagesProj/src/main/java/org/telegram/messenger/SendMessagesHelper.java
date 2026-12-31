@@ -4446,6 +4446,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             // （原链会造负 id 发送中消息并试图联网，本地模式两者皆禁）。
             if (LocalMode.isPlainTextMessage(sendMessageParams)) {
                 LocalMode.getInstance(currentAccount).sendLocalTextMessage(sendMessageParams);
+            } else if (sendMessageParams.photo != null || sendMessageParams.document != null
+                    || sendMessageParams.location != null) {
+                // phase3：图片/相册/文件/语音/贴纸本地落盘。
+                LocalMode.getInstance(currentAccount).sendLocalMediaMessage(sendMessageParams);
             }
             return;
         }
