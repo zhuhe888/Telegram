@@ -1707,6 +1707,8 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     public class DialogsRecyclerView extends BlurredRecyclerView implements StoriesListPlaceProvider.ClippedView {
 
         public boolean updateDialogsOnNextDraw;
+        private float localPullDownY = -1;
+        private float localPullMaxDy;
         private boolean firstLayout = true;
         private boolean ignoreLayout;
         private final ViewPage parentPage;
@@ -2193,6 +2195,28 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 return false;
             }
             int action = e.getAction();
+            // phase3：正常模式聊天列表下拉刷新弹封禁框（触摸层判定，
+            // 不消费事件；调试模式归档/故事 overscroll 原样）。
+            if (action == MotionEvent.ACTION_DOWN) {
+                localPullDownY = -1;
+                localPullMaxDy = 0;
+                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)
+                        && parentPage.dialogsType == DIALOGS_TYPE_DEFAULT
+                        && folderId == 0 && !onlySelect
+                        && parentPage.layoutManager.findFirstVisibleItemPosition()
+                                <= (hasHiddenArchive() ? 1 : 0)) {
+                    localPullDownY = e.getY();
+                }
+            } else if (action == MotionEvent.ACTION_MOVE && localPullDownY >= 0) {
+                localPullMaxDy = Math.max(localPullMaxDy, e.getY() - localPullDownY);
+            } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+                    && localPullDownY >= 0) {
+                if (action == MotionEvent.ACTION_UP && localPullMaxDy > dp(70)) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(DialogsActivity.this);
+                }
+                localPullDownY = -1;
+                localPullMaxDy = 0;
+            }
             if (action == MotionEvent.ACTION_DOWN) {
                 setOverScrollMode(View.OVER_SCROLL_ALWAYS);
             }
@@ -13522,7 +13546,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         // 本地离线模式（phase2）：新建联系人选头像的回传。
         if (UserConfig.getInstance(currentAccount).isLocalMode()
                 && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
-                        .handleAvatarActivityResult(requestCode, resultCode, data)) {
+                        .handleAvatarActivityResult(requestCode, resultCode, data)
+                || getUserConfig().isLocalMode()
+                && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .handleIconActivityResult(requestCode, resultCode, data)) {
             return;
         }
         super.onActivityResultFragment(requestCode, resultCode, data);
