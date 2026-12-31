@@ -2596,6 +2596,15 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 if (getParentActivity() == null) {
                     return;
                 }
+                // phase3：正常模式自己资料编辑入口（铅笔/⋮/头像展开）弹封禁框。
+                if ((myProfile || userId == getUserConfig().getClientUserId())
+                        && org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)
+                        && (id == edit_profile || id == edit_info || id == add_photo
+                        || id == edit_avatar || id == delete_avatar || id == set_as_main
+                        || id == edit_color || id == set_username)) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(ProfileActivity.this);
+                    return;
+                }
                 if (id == -1) {
                     if (sharedMediaLayout != null && sharedMediaLayout.scrollSlidingTextTabStrip != null && sharedMediaLayout.scrollSlidingTextTabStrip.isReordering()) {
                         stopTabsReorder();
@@ -3977,7 +3986,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                         onWriteButtonClick();
                         break;
                     case ProfileActionsView.KEY_EDIT_INFO:
-                        presentFragment(new UserInfoActivity());
+                        if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(ProfileActivity.this);
+                        } else {
+                            presentFragment(new UserInfoActivity());
+                        }
                         break;
                     case ProfileActionsView.KEY_EDIT_USERNAME:
                         TLRPC.User user = getUserConfig().getCurrentUser();
@@ -3995,7 +4008,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                             AndroidUtilities.addToClipboard("@" + UserObject.getPublicUsername(user));
                         });
                         itemOptions.add(R.drawable.msg_edit, getString(R.string.ProfileUsernameEdit), () -> {
-                            presentFragment(new ChangeUsernameActivity());
+                            if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                                org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(ProfileActivity.this);
+                            } else {
+                                presentFragment(new ChangeUsernameActivity());
+                            }
                         });
                         itemOptions.forceBottom(true);
                         itemOptions.translate(x - dp(8), actionsView.getMeasuredHeight() - dp(16));
@@ -4602,11 +4619,23 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             } else if (position == languageRow) {
                 presentFragment(new LanguageSelectActivity());
             } else if (position == setUsernameRow) {
-                presentFragment(new ChangeUsernameActivity());
+                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+                } else {
+                    presentFragment(new ChangeUsernameActivity());
+                }
             } else if (position == bioRow) {
-                presentFragment(new UserInfoActivity());
+                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+                } else {
+                    presentFragment(new UserInfoActivity());
+                }
             } else if (position == numberRow) {
-                presentFragment(new ActionIntroActivity(ActionIntroActivity.ACTION_TYPE_CHANGE_PHONE_NUMBER));
+                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+                } else {
+                    presentFragment(new ActionIntroActivity(ActionIntroActivity.ACTION_TYPE_CHANGE_PHONE_NUMBER));
+                }
             } else if (position == setAvatarRow) {
                 onWriteButtonClick();
             } else if (position == premiumRow) {
@@ -6315,6 +6344,14 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     }
 
     private void onCallClicked(boolean isVideoCall) {
+        // phase3：本地模式通话改选时长落记录，不进真 VoIP。
+        if (getUserConfig().isLocalMode()) {
+            long dialogId = userId != 0 ? userId : -chatId;
+            if (dialogId != 0) {
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showCallDurationDialog(this, dialogId, isVideoCall);
+            }
+            return;
+        }
         if (userId != 0) {
             TLRPC.User user = getMessagesController().getUser(userId);
             if (user != null) {
@@ -7144,6 +7181,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     }
 
     private void onWriteButtonClick() {
+        // phase3：正常模式改自己头像弹封禁框（看别人资料的 else 分支不拦）。
+        if (userId != 0 && imageUpdater != null && org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+            return;
+        }
         if (userId != 0) {
             if (imageUpdater != null) {
                 TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(UserConfig.getInstance(currentAccount).getClientUserId());
@@ -10712,6 +10754,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
 
     private void updateOnlineCount(boolean notify) {
         onlineCount = 0;
+        // phase3：本地群在线人数设定值优先（与聊天顶栏一致）。
+        if (getUserConfig().isLocalMode() && chatInfo != null && chatInfo.online_count > 0) {
+            onlineCount = chatInfo.online_count;
+            return;
+        }
         int currentTime = getConnectionsManager().getCurrentTime();
         sortedUsers.clear();
         if (chatInfo instanceof TLRPC.TL_chatFull || chatInfo instanceof TLRPC.TL_channelFull && chatInfo.participants_count <= 200 && chatInfo.participants != null) {
@@ -16496,6 +16543,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
 
     private boolean editRow(View view, int position) {
         if (!myProfile) return false;
+        // phase3：正常模式长按行编辑菜单整体弹封禁框（含复制项一并拦，口径从严）。
+        if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+            return true;
+        }
 
         final View cell = view;
         if (view instanceof ProfileChannelCell) {
