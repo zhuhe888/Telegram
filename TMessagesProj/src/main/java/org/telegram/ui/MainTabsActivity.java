@@ -710,6 +710,11 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         ThemeBind.selectorBackground(btn, Theme.createRadSelectorDrawable(getThemedColor(Theme.key_listSelector), 0, 0), null, ThemeBind.of(Theme.key_listSelector), getResourceProvider());
 
         final TLRPC.User user = UserConfig.getInstance(account).getCurrentUser();
+        if (user == null) {
+            // fix-profile：本地种号/重启时序下 currentUser 可能暂为空，
+            // AvatarDrawable/setForUserOrChat/getUserName 不保证容忍 null。
+            return btn;
+        }
 
         final AvatarDrawable avatarDrawable = new AvatarDrawable();
         avatarDrawable.setInfo(user);
@@ -857,6 +862,15 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             dialogsActivity.setMainTabsActivityController(new MainTabsActivityControllerImpl());
             return dialogsActivity;
         } else if (position == POSITION_PROFILE) {
+            if (getUserConfig().isLocalMode()) {
+                // fix-profile：资料页签创建前确保 self 已进内存用户表，
+                // 避免 dialogs 异步加载未完成时 ProfileActivity 拿不到
+                // user 而闪退（时序竞态，见 FIX-PROFILE-REPORT）。
+                TLRPC.User self = getUserConfig().getCurrentUser();
+                if (self != null) {
+                    getMessagesController().putUser(self, true);
+                }
+            }
             Bundle args = new Bundle();
             args.putLong("user_id", UserConfig.getInstance(currentAccount).getClientUserId());
             args.putBoolean("my_profile", true);
