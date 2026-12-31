@@ -123,7 +123,7 @@ public class ArchiveSettingsActivity extends BaseFragment implements Notificatio
             }
         });
 
-        getContactsController().loadGlobalPrivacySetting();
+        if (!org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) getContactsController().loadGlobalPrivacySetting();
         settings = getContactsController().getGlobalPrivacySettings();
         if (settings == null) {
             settings = new TLRPC.TL_globalPrivacySettings();
