@@ -123,8 +123,9 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
     private LinearLayoutManager layoutManager;
     private SearchAdapter searchListViewAdapter;
 
-    private SimpleActionBarMenuItem sortItem;
-    private boolean sortByName;
+        private SimpleActionBarMenuItem sortItem;
+        private SimpleActionBarMenuItem localEditItem;
+        private boolean sortByName;
 
     private FragmentFloatingButton floatingButton;
     private boolean floatingButtonVisibleByScroll = true;
@@ -169,7 +170,8 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
     private final static int search_button = 0;
     private final static int sort_button = 1;
 
-    private final static int delete = 100;
+        private final static int delete = 100;
+        private final static int local_edit_contact = 101;
 
 
 
@@ -265,18 +267,34 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
             simpleActionBar.setBackButtonDrawable(new BackDrawable(false));
         }
 
-        final SimpleActionBarMenu actionMode = simpleActionBar.createActionMode();
-        actionMode.addItemWithWidth(delete, R.drawable.msg_delete, dp(54), getString(R.string.Delete));
+            final SimpleActionBarMenu actionMode = simpleActionBar.createActionMode();
+            localEditItem = actionMode.addItemWithWidth(local_edit_contact, R.drawable.msg_edit, dp(54), "更改联系人资料");
+            localEditItem.setVisibility(View.GONE);
+            actionMode.addItemWithWidth(delete, R.drawable.msg_delete, dp(54), getString(R.string.Delete));
         simpleActionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
                 if (id == -1) {
                     if (simpleActionBar.isActionModeShowed()) {
                         hideActionMode();
-                    } else {
-                        finishFragment();
-                    }
-                } else if (id == delete) {
+                        } else {
+                            finishFragment();
+                        }
+                    } else if (id == local_edit_contact) {
+                        if (getUserConfig().isLocalMode()
+                                && org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)
+                                && selectedContacts.size() == 1) {
+                            long userId = selectedContacts.keyAt(0);
+                            hideActionMode();
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                                    .showEditUserDialog(ContactsActivity.this, userId, () -> {
+                                        getContactsController().loadContacts(true, 0);
+                                        if (listViewAdapter != null) {
+                                            listViewAdapter.notifyDataSetChanged();
+                                        }
+                                    });
+                        }
+                    } else if (id == delete) {
                     performSelectedContactsDelete();
                 } else if (id == sort_button) {
                     toggleSort();
@@ -493,9 +511,21 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
                             AccountFrozenAlert.show(currentAccount);
                             return;
                         }
-                        NewContactBottomSheet activity = new NewContactBottomSheet(ContactsActivity.this, getContext());
-                        activity.setInitialPhoneNumber(str, true);
-                        activity.show();
+                            if (getUserConfig().isLocalMode()) {
+                                if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                                            .showAddContactDialog(ContactsActivity.this, str, () -> {
+                                                getContactsController().loadContacts(true, 0);
+                                                if (listViewAdapter != null) {
+                                                    listViewAdapter.notifyDataSetChanged();
+                                                }
+                                            });
+                                }
+                            } else {
+                                NewContactBottomSheet activity = new NewContactBottomSheet(ContactsActivity.this, getContext());
+                                activity.setInitialPhoneNumber(str, true);
+                                activity.show();
+                            }
                     }
                 } else if (object instanceof ContactsController.Contact) {
                     ContactsController.Contact contact = (ContactsController.Contact) object;
@@ -767,7 +797,19 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
                     AccountFrozenAlert.show(currentAccount);
                     return;
                 }
-                new NewContactBottomSheet(ContactsActivity.this, getContext()).show();
+                    if (getUserConfig().isLocalMode()) {
+                        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                                    .showAddContactDialog(ContactsActivity.this, null, () -> {
+                                        getContactsController().loadContacts(true, 0);
+                                        if (listViewAdapter != null) {
+                                            listViewAdapter.notifyDataSetChanged();
+                                        }
+                                    });
+                        }
+                    } else {
+                        new NewContactBottomSheet(ContactsActivity.this, getContext()).show();
+                    }
             });
 
             floatingButton.setAnimation(R.raw.write_contacts_fab_icon, 44);
@@ -831,7 +873,16 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
         return false;
     }
 
-    private void showOrUpdateActionMode(Object cell) {
+        private void updateLocalEditItemVisibility() {
+            if (localEditItem != null) {
+                boolean show = getUserConfig().isLocalMode()
+                        && org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)
+                        && selectedContacts.size() == 1;
+                localEditItem.setVisibility(show ? View.VISIBLE : View.GONE);
+            }
+        }
+
+        private void showOrUpdateActionMode(Object cell) {
         boolean checked;
         if (cell instanceof UserCell) {
             checked = addOrRemoveSelectedContact((UserCell) cell);
@@ -854,10 +905,11 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
             simpleActionBar.showActionMode();
         }
 
-        simpleActionBar.setActionModeCount(selectedContacts.size(), updateAnimated);
-    }
+            simpleActionBar.setActionModeCount(selectedContacts.size(), updateAnimated);
+            updateLocalEditItemVisibility();
+        }
 
-    private void hideActionMode() {
+        private void hideActionMode() {
         simpleActionBar.hideActionMode();
         int count = listView.getChildCount();
         for (int i = 0; i < count; i++) {
@@ -1064,12 +1116,31 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
     }
 
     @Override
-    public void onResume() {
-        super.onResume();
-        if (listViewAdapter != null) {
-            listViewAdapter.notifyDataSetChanged();
+        public void onResume() {
+            super.onResume();
+            if (getUserConfig().isLocalMode()) {
+                getContactsController().loadContacts(true, 0);
+            }
+            updateLocalEditItemVisibility();
+            checkUi_floatingButtonVisible();
+            if (listViewAdapter != null) {
+                listViewAdapter.notifyDataSetChanged();
+            }
         }
-    }
+
+        @Override
+        public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+            if (getUserConfig().isLocalMode()
+                    && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .handleAvatarActivityResult(requestCode, resultCode, data)) {
+                getContactsController().loadContacts(true, 0);
+                if (listViewAdapter != null) {
+                    listViewAdapter.notifyDataSetChanged();
+                }
+                return;
+            }
+            super.onActivityResultFragment(requestCode, resultCode, data);
+        }
 
     @Override
     public void onBecomeFullyVisible() {
@@ -1399,7 +1470,13 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
 
     private void checkUi_floatingButtonVisible() {
         if (floatingButton != null && listViewAdapter != null) {
-            floatingButton.setButtonVisible(floatingButtonVisibleByScroll && !searching && !listViewAdapter.isEmpty(), true);
+                boolean visible = floatingButtonVisibleByScroll && !searching && !listViewAdapter.isEmpty();
+                if (getUserConfig().isLocalMode()) {
+                    // 本地新建联系人仅调试开；空列表也要能点 FAB 建第一个。
+                    visible = floatingButtonVisibleByScroll && !searching
+                            && org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount);
+                }
+                floatingButton.setButtonVisible(visible, true);
         }
     }
 
