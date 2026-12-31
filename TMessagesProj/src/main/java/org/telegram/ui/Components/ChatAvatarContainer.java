@@ -275,6 +275,9 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
                     openProfile(true);
                 }
             });
+                    // 本地离线模式（phase2）：顶栏头像长按钩子（调试模式改资料）；
+            // 返回 false 时不消费，保持原行为（无长按动作）。
+            avatarImageView.setOnLongClickListener(v -> onAvatarLongClick());
         }
 
         titleTextView = new SimpleTextConnectedView(context, titleTextLargerCopyView);
@@ -471,6 +474,10 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
     }
 
     protected boolean onAvatarClick() {
+        return false;
+    }
+
+    protected boolean onAvatarLongClick() {
         return false;
     }
 
