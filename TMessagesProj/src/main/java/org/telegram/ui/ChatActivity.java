@@ -1736,8 +1736,11 @@ public class ChatActivity extends BaseFragment implements
 
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
-    private final static int local_speaker = 76;
-    private final static int local_group_call = 77;
+        private final static int local_speaker = 76;
+        private final static int local_group_call = 77;
+        // fix-phase2bugs：三点菜单编辑正门（77 已被三期群通话占用）。
+        private final static int local_edit_contact = 79;
+        private final static int local_edit_group = 80;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -3764,9 +3767,21 @@ public class ChatActivity extends BaseFragment implements
                             finishFragment();
                         }
                     }
-                } else if (id == local_speaker) {
-                    showLocalSpeakerPicker();
-                } else if (id == view_as_topics) {
+                    } else if (id == local_speaker) {
+                        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                            showLocalSpeakerPicker();
+                        }
+                    } else if (id == local_edit_contact) {
+                        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                                    .showEditUserDialog(ChatActivity.this, dialog_id, () -> updateLocalSpeakerBar());
+                        }
+                    } else if (id == local_edit_group) {
+                        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount) && currentChat != null) {
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                                    .showEditChatDialog(ChatActivity.this, currentChat.id, () -> updateLocalSpeakerBar());
+                        }
+                    } else if (id == view_as_topics) {
                     if (getUserConfig().getClientUserId() == dialog_id) {
                         getMessagesController().setSavedViewAs(true);
                         avatarContainer.openProfile(false, true, true);
@@ -4455,11 +4470,21 @@ public class ChatActivity extends BaseFragment implements
                 });
                 muteItemGap = headerItem.lazilyAddColoredGap();
             }
-            if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
-                // 本地离线模式（phase2 调试模式）：顶栏菜单「以…身份发送」
-                // 仅调试开时出现；调试关入口消失（正常模式）。
-                headerItem.lazilyAddSubItem(local_speaker, R.drawable.msg_callback, "以…身份发送");
-            }
+                if (getUserConfig().isLocalMode()) {
+                    // fix-phase2bugs：菜单项始终建好、按调试开关显隐，
+                    // 设置页切换调试后回聊天页 onResume 能即时刷新。
+                    headerItem.lazilyAddSubItem(local_speaker, R.drawable.msg_callback, "以…身份发送");
+                    if (currentChat != null) {
+                        headerItem.lazilyAddSubItem(local_edit_group, R.drawable.msg_edit, "更改群资料");
+                    } else {
+                        headerItem.lazilyAddSubItem(local_edit_contact, R.drawable.msg_edit,
+                                dialog_id == getUserConfig().getClientUserId() ? "更改我的资料" : "更改联系人资料");
+                    }
+                    boolean debug = org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount);
+                    headerItem.setSubItemShown(local_speaker, debug);
+                    headerItem.setSubItemShown(local_edit_contact, debug && currentChat == null);
+                    headerItem.setSubItemShown(local_edit_group, debug && currentChat != null);
+                }
             if (getUserConfig().isLocalMode() && currentChat != null) {
                 // phase3：群聊顶栏菜单语音聊天入口（选时长落记录）。
                 headerItem.lazilyAddSubItem(local_group_call, R.drawable.msg_callback, "语音聊天");
@@ -10204,8 +10229,14 @@ public class ChatActivity extends BaseFragment implements
         updateLocalSpeakerBar();
     }
 
-    private void updateLocalSpeakerBar() {
-        if (localSpeakerBar == null || topPanelLayout == null) {
+        private void updateLocalSpeakerBar() {
+            if (headerItem != null && getUserConfig().isLocalMode()) {
+                boolean debug = org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount);
+                headerItem.setSubItemShown(local_speaker, debug);
+                headerItem.setSubItemShown(local_edit_contact, debug && currentChat == null);
+                headerItem.setSubItemShown(local_edit_group, debug && currentChat != null);
+            }
+            if (localSpeakerBar == null || topPanelLayout == null) {
             return;
         }
         boolean show = false;
