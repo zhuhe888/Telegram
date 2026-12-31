@@ -160,6 +160,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
 
     private SizeNotifierFrameLayout contentView;
     private UniversalRecyclerView listView;
+    // 本地离线模式（phase2）：帮助区连点计数，3 次切换「调试模式」行显隐。
+    private int localDebugHelpTapCount;
+    private long localDebugHelpTapTime;
 
     private ActionBarMenuItem searchItem, otherItem;
     private String query;
@@ -713,6 +716,20 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         }
     }
 
+    @Override
+    public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+        // 本地离线模式（phase2）：调试模式改自己头像的选图回传。
+        if (UserConfig.getInstance(currentAccount).isLocalMode()
+                && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .handleAvatarActivityResult(requestCode, resultCode, data)) {
+            if (listView != null && listView.adapter != null) {
+                listView.adapter.update(true);
+            }
+            return;
+        }
+        super.onActivityResultFragment(requestCode, resultCode, data);
+    }
+
     private ArrayList<Integer> accountNumbers = new ArrayList<>();
     private void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
         if (searchItem.isSearchFieldVisible2()) {
@@ -841,6 +858,18 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         items.add(SettingCell.Factory.of(18, IconBackgroundColors.BLUE_LIGHT.top, IconBackgroundColors.BLUE_LIGHT.bottom, R.drawable.settings_faq, getString(R.string.TelegramFAQ)));
         items.add(SettingCell.Factory.of(23, IconBackgroundColors.PURPLE.top, IconBackgroundColors.PURPLE.bottom, R.drawable.settings_features, getString(R.string.TelegramFeatures)));
         items.add(SettingCell.Factory.of(19, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_policy, getString(R.string.PrivacyPolicy)));
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地离线模式（phase2）：「调试模式」开关行默认隐藏，帮助区
+            // 行（提问题/常见问题）连点 3 次切换显隐，状态持久化。
+            org.telegram.messenger.local.LocalMode localMode =
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+            if (localMode.isDebugRowVisible()) {
+                items.add(UItem.asSwitchNoIcon(9901, "调试模式").setChecked(localMode.isDebugEnabled()));
+                if (localMode.isDebugEnabled()) {
+                    items.add(SettingCell.Factory.of(9902, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_account, "修改我的资料"));
+                }
+            }
+        }
 
         if (SharedSettings.experimentalSettingsAllowed.get()) {
             items.add(UItem.asShadow(null));
@@ -915,6 +944,47 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 search.addRecent(item.object);
             }
             return;
+        }
+        if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+            // 本地离线模式（phase2）：帮助区行连点 3 次切换「调试模式」行
+            // 显隐。原生设置页没有单独一行叫「帮助与反馈」，帮助区首行
+            // 「提问题」(17) 与「Telegram 常见问题」(18) 任一连点 3 次
+            // （2.5 秒内）即切换；前两次点击不触发原动作，避免连点时
+            // 弹窗/跳浏览器打断计数。显隐与开关状态均持久化。
+            org.telegram.messenger.local.LocalMode localMode =
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+            if (item.id == 17 || item.id == 18) {
+                long now = System.currentTimeMillis();
+                if (now - localDebugHelpTapTime > 2500) {
+                    localDebugHelpTapCount = 0;
+                }
+                localDebugHelpTapTime = now;
+                localDebugHelpTapCount++;
+                if (localDebugHelpTapCount >= 3) {
+                    localDebugHelpTapCount = 0;
+                    localMode.setDebugRowVisible(!localMode.isDebugRowVisible());
+                    if (listView != null && listView.adapter != null) {
+                        listView.adapter.update(true);
+                    }
+                }
+                return;
+            }
+            if (item.id == 9901) {
+                boolean enabled = !localMode.isDebugEnabled();
+                localMode.setDebugEnabled(enabled);
+                if (listView != null && listView.adapter != null) {
+                    listView.adapter.update(true);
+                }
+                return;
+            }
+            if (item.id == 9902) {
+                localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                    if (listView != null && listView.adapter != null) {
+                        listView.adapter.update(true);
+                    }
+                });
+                return;
+            }
         }
         switch (item.id) {
             case 1:
