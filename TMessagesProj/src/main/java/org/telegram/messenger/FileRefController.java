@@ -3,6 +3,7 @@ package org.telegram.messenger;
 import android.os.SystemClock;
 import android.util.Pair;
 
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -509,6 +510,13 @@ public class FileRefController extends BaseController {
     }
 
     private void requestReferenceFromServer(Object parentObject, String locationKey, String parentKey, Object[] args) {
+        // impl3：本地引用刷新立即失败广播，waiters 走各自失败收尾不永等。
+        // cache=false 不缓存失败，后续本地数据补齐后仍可重试。
+        if (LocalMode.isLocalMode(currentAccount)) {
+            onRequestComplete(locationKey, parentKey, null,
+                    new TLRPC.TL_error("LOCAL_MODE"), false, false);
+            return;
+        }
         if (parentObject instanceof StoriesController.BotPreview) {
             StoriesController.BotPreview storyItem = (StoriesController.BotPreview) parentObject;
             if (storyItem.list == null) {
