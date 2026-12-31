@@ -201,6 +201,15 @@ public class PostsSearchContainer extends FrameLayout {
     }
 
     private void load(final boolean pay) {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            loading = false;
+            endReached = true;
+            newsMessagesEndReached = true;
+            emptyButton.setLoading(false);
+            updateEmptyView();
+            listView.adapter.update(true);
+            return;
+        }
         if (loading) return;
 
         final boolean news = TextUtils.isEmpty(lastQuery);
@@ -395,6 +404,11 @@ public class PostsSearchContainer extends FrameLayout {
     private int floodLoadingRequestId = -1;
 
     private void loadFlood(String query) {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            floodLoading = false;
+            load(false);
+            return;
+        }
         if (floodLoadingRequestId >= 0) {
             ConnectionsManager.getInstance(currentAccount).cancelRequest(floodLoadingRequestId, true);
             floodLoadingRequestId = -1;
@@ -441,7 +455,7 @@ public class PostsSearchContainer extends FrameLayout {
 
     private boolean isEmpty;
     private void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
-        if (flood == null) {
+        if (flood == null && !org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
             items.add(UItem.asFlicker(-1, FlickerLoadingView.DIALOG_CELL_TYPE));
             items.add(UItem.asFlicker(-2, FlickerLoadingView.DIALOG_CELL_TYPE));
             items.add(UItem.asFlicker(-3, FlickerLoadingView.DIALOG_CELL_TYPE));
