@@ -587,8 +587,12 @@ public class DataSettingsActivity extends BaseFragment {
                 builder.setTitle(LocaleController.getString(R.string.AreYouSureClearDraftsTitle));
                 builder.setMessage(LocaleController.getString(R.string.AreYouSureClearDrafts));
                 builder.setPositiveButton(LocaleController.getString(R.string.Delete), (dialogInterface, i) -> {
-                    TLRPC.TL_messages_clearAllDrafts req = new TLRPC.TL_messages_clearAllDrafts();
-                    getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> getMediaDataController().clearAllDrafts(true)));
+                    if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                        getMediaDataController().clearAllDrafts(true);
+                    } else {
+                        TLRPC.TL_messages_clearAllDrafts req = new TLRPC.TL_messages_clearAllDrafts();
+                        getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> getMediaDataController().clearAllDrafts(true)));
+                    }
                 });
                 builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
                 AlertDialog alertDialog = builder.create();
