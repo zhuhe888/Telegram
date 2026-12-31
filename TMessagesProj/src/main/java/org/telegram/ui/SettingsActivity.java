@@ -372,6 +372,11 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         };
         topView.addView(avatarTouchView, LayoutHelper.createFrame(120, 120, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 23 - 12, 0, 0));
         avatarTouchView.setOnClickListener(v -> {
+            // phase3：正常模式点头像改资料弹封禁框。
+            if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
+                return;
+            }
             TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(UserConfig.getInstance(currentAccount).getClientUserId());
             if (user == null) {
                 user = UserConfig.getInstance(currentAccount).getCurrentUser();
@@ -721,7 +726,10 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         // 本地离线模式（phase2）：调试模式改自己头像的选图回传。
         if (UserConfig.getInstance(currentAccount).isLocalMode()
                 && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
-                        .handleAvatarActivityResult(requestCode, resultCode, data)) {
+                        .handleAvatarActivityResult(requestCode, resultCode, data)
+                || UserConfig.getInstance(currentAccount).isLocalMode()
+                && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .handleIconActivityResult(requestCode, resultCode, data)) {
             if (listView != null && listView.adapter != null) {
                 listView.adapter.update(true);
             }
@@ -867,6 +875,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 items.add(UItem.asSwitchNoIcon(9901, "调试模式").setChecked(localMode.isDebugEnabled()));
                 if (localMode.isDebugEnabled()) {
                     items.add(SettingCell.Factory.of(9902, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_account, "修改我的资料"));
+                    items.add(SettingCell.Factory.of(9903, IconBackgroundColors.BLUE.top, IconBackgroundColors.BLUE.bottom, R.drawable.settings_account, "状态图标"));
                 }
             }
         }
@@ -975,6 +984,19 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 if (listView != null && listView.adapter != null) {
                     listView.adapter.update(true);
                 }
+                return;
+            }
+            if (item.id == 9903) {
+                localMode.showEmojiStatusPicker(this, localMode.selfId(), () -> {
+                    if (listView != null && listView.adapter != null) {
+                        listView.adapter.update(true);
+                    }
+                });
+                return;
+            }
+            if (item.id == 1 && localMode.isNormalMode()) {
+                // phase3：正常模式「账户」改资料入口弹封禁框。
+                localMode.showBannedDialog(this);
                 return;
             }
             if (item.id == 9902) {
