@@ -347,6 +347,18 @@ public class LocalMode {
         return user.id;
     }
 
+    // fix-call-arg：新建联系人表单（名字/用户名/手机号）入口。
+    // 原补丁 showAddContactDialog 按此签名调用，但只有
+    // (String, boolean, long) 版，编译不过；补重载：先造联系人，
+    // 再走 updateUserProfile 落用户名/手机号（规范化口径与改资料一致）。
+    public long addLocalContact(String name, String username, String phone) {
+        long userId = addLocalContact(name, false, 0);
+        if (userId != 0) {
+            updateUserProfile(userId, null, null, username, phone, null);
+        }
+        return userId;
+    }
+
     // ------------------------------------------------------------------
     // §4.3 空对话上列表：putMessages 也会自动建对话行，但「先上列表、
     // 暂无消息」（新建联系人/群、选人进聊天页）必须走这里。
@@ -833,7 +845,7 @@ public class LocalMode {
             media.spoiler = params.hasMediaSpoilers;
             media.photo = params.photo;
             message.media = media;
-            if (params.path != null && params.path.startsWith("http")) {
+            if (params.path != null && params.path.length() > 0) {
                 message.attachPath = params.path;
             } else if (params.photo.sizes != null && !params.photo.sizes.isEmpty()) {
                 TLRPC.FileLocation location = params.photo.sizes.get(params.photo.sizes.size() - 1).location;
@@ -1183,6 +1195,18 @@ public class LocalMode {
             if (username != null) {
                 String value = username.trim().replace("@", "");
                 user.username = value.length() > 0 ? value : null;
+                // final-fix：同步 usernames 列表，避免 getPublicUsername 返回旧值。
+                if (user.usernames == null) {
+                    user.usernames = new ArrayList<>();
+                }
+                user.usernames.clear();
+                if (user.username != null) {
+                    TLRPC.TL_username entry = new TLRPC.TL_username();
+                    entry.username = user.username;
+                    entry.active = true;
+                    entry.editable = true;
+                    user.usernames.add(entry);
+                }
             }
                 if (phone != null) {
                     String value = phone.trim().replace("+", "").replace(" ", "").replace("-", "");
@@ -2568,7 +2592,9 @@ public class LocalMode {
                 if (onDone != null) onDone.run();
             });
             grid.addView(none);
-            for (long docId : menuDocs.get(selectedMenu[0])) {
+            java.util.ArrayList<Long> docs = selectedMenu[0] < menuDocs.size()
+                    ? menuDocs.get(selectedMenu[0]) : new java.util.ArrayList<>();
+            for (long docId : docs) {
                 View cellView = makeIconCell(activity, docId, cell, docId == currentDocId);
                 cellView.setOnClickListener(v -> {
                     setUserEmojiStatus(targetUserId, docId);
@@ -2625,7 +2651,15 @@ public class LocalMode {
         final AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable drawable =
                 new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(null, size,
                         AnimatedEmojiDrawable.CACHE_TYPE_EMOJI_STATUS);
-        drawable.set(docId, false);
+        drawable.setCurrentAccount(currentAccount);
+        try {
+            org.json.JSONObject doc = loadIconRegistry().getJSONObject("docs")
+                    .optJSONObject(String.valueOf(docId));
+            if (doc != null) {
+                drawable.set(buildIconDocument(docId, doc), false);
+            }
+        } catch (Exception ignored) {
+        }
         View view = new View(activity) {
             @Override
             protected void onDraw(android.graphics.Canvas canvas) {
