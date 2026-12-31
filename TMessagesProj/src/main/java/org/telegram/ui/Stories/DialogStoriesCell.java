@@ -78,6 +78,7 @@ import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AnimatedFloat;
 import org.telegram.ui.Components.AnimatedTextView;
 import org.telegram.ui.Components.AvatarDrawable;
+import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ButtonBounce;
 import org.telegram.ui.Components.CanvasButton;
 import org.telegram.ui.Components.CombinedDrawable;
@@ -1245,6 +1246,14 @@ public class DialogStoriesCell extends FrameLayout implements NotificationCenter
     }
 
     public void openStoryRecorder(long dialogId) {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            // impl4 B-12/B-13: local publish has no upload answer in UI layer;
+            // do not open recorder that would leave uploading dots forever.
+            if (fragment != null) {
+                BulletinFactory.of(fragment).createErrorBulletin("本地模式暂不支持发布动态").show();
+            }
+            return;
+        }
         if (dialogId == 0) {
             final StoriesController.StoryLimit storyLimit = MessagesController.getInstance(currentAccount).getStoriesController().checkStoryLimit();
             if (storyLimit != null && storyLimit.active(currentAccount)) {
