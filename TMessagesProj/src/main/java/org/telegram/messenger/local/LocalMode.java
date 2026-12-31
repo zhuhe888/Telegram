@@ -39,6 +39,7 @@ import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
 import org.telegram.messenger.support.LongSparseIntArray;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
 
@@ -666,18 +667,7 @@ public class LocalMode {
             }
             MessagesStorage.getInstance(currentAccount).putMessages(messages, true, false, false, 0, 0, 0);
             if (message.out && !bannedFail) {
-                // 本地发送即送达/已读：正 id + send_state=0 本就是已发送态，
-                // 再把 outbox_max 推到本条，气泡/列表直接双勾，不等服务器已读回执。
-                MessagesController controller = MessagesController.getInstance(currentAccount);
-                Integer prevOutbox = controller.dialogs_read_outbox_max.get(dialogId);
-                controller.dialogs_read_outbox_max.put(dialogId, Math.max(prevOutbox != null ? prevOutbox : 0, mid));
-                TLRPC.Dialog dialog = controller.dialogs_dict.get(dialogId);
-                if (dialog != null && dialog.read_outbox_max_id < mid) {
-                    dialog.read_outbox_max_id = mid;
-                }
-                LongSparseIntArray outbox = new LongSparseIntArray();
-                outbox.put(dialogId, mid);
-                MessagesStorage.getInstance(currentAccount).updateDialogsWithReadMessages(null, outbox, null, null, true);
+                pushOutbox(dialogId, mid);
             }
             // MessageObject 四参构造已由官方调用点核实存在
             // （SendMessagesHelper.java L1895、MessagesController.java L10470）。
@@ -687,17 +677,42 @@ public class LocalMode {
             // 官方共用界面刷新入口（MessagesController.java L22223），不要自己拼通知。
             MessagesController.getInstance(currentAccount).updateInterfaceWithMessages(dialogId, arrayList, 0);
             if (bannedFail) {
-                final int failedMid = mid;
-                AndroidUtilities.runOnUIThread(() -> {
-                    message.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
-                    MessagesStorage.getInstance(currentAccount).markMessageAsSendError(message, 0);
-                    NotificationCenter.getInstance(currentAccount).postNotificationName(
-                            NotificationCenter.messageSendError, failedMid);
-                    NotificationCenter.getInstance(currentAccount).postNotificationName(
-                            NotificationCenter.dialogsNeedReload);
-                }, 15000);
+                scheduleBannedFail(message);
             }
         });
+    }
+
+    // impl3：本地发送即送达/已读：正 id + send_state=0 本就是已发送态，
+    // 再把 outbox_max 推到本条，气泡/列表直接双勾，不等服务器已读回执。
+    // 发送/转发/重发共用。
+    private void pushOutbox(long dialogId, int mid) {
+        MessagesController controller = MessagesController.getInstance(currentAccount);
+        Integer prevOutbox = controller.dialogs_read_outbox_max.get(dialogId);
+        controller.dialogs_read_outbox_max.put(dialogId, Math.max(prevOutbox != null ? prevOutbox : 0, mid));
+        TLRPC.Dialog dialog = controller.dialogs_dict.get(dialogId);
+        if (dialog != null && dialog.read_outbox_max_id < mid) {
+            dialog.read_outbox_max_id = mid;
+        }
+        LongSparseIntArray outbox = new LongSparseIntArray();
+        outbox.put(dialogId, mid);
+        MessagesStorage.getInstance(currentAccount).updateDialogsWithReadMessages(null, outbox, null, null, true);
+    }
+
+    // impl3：正常模式封禁模拟，发送中 15 秒后置失败落盘。发送/转发/重发共用。
+    private void scheduleBannedFail(final TLRPC.Message message) {
+        final int failedMid = message.id;
+        AndroidUtilities.runOnUIThread(() -> {
+            // 期间已被删除/改态则不回写失败态，避免复活已删消息。
+            if (message.send_state != MessageObject.MESSAGE_SEND_STATE_SENDING) {
+                return;
+            }
+            message.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+            MessagesStorage.getInstance(currentAccount).markMessageAsSendError(message, 0);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.messageSendError, failedMid);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.dialogsNeedReload);
+        }, 15000);
     }
 
     private TLRPC.Peer peerForDialog(long dialogId) {
@@ -869,8 +884,73 @@ public class LocalMode {
                 }
             }
         } else if (params.location != null) {
-            message.media = params.location;
+            // impl3：实时位置本地降级为静态位置（无广播链，不假装在共享）。
+            if (params.location instanceof TLRPC.TL_messageMediaGeoLive) {
+                TLRPC.TL_messageMediaGeo geo = new TLRPC.TL_messageMediaGeo();
+                geo.geo = params.location.geo != null ? params.location.geo
+                        : new TLRPC.TL_geoPointEmpty();
+                message.media = geo;
+            } else {
+                message.media = params.location;
+            }
+        } else if (params.user != null) {
+            // impl3 B-05：联系人卡落盘（分享联系人/附件联系人/转发联系人）。
+            TLRPC.TL_messageMediaContact media = new TLRPC.TL_messageMediaContact();
+            media.phone_number = params.user.phone != null ? params.user.phone : "";
+            media.first_name = params.user.first_name != null ? params.user.first_name : "";
+            media.last_name = params.user.last_name != null ? params.user.last_name : "";
+            media.vcard = "";
+            media.user_id = params.user.id;
+            message.media = media;
+        } else if (params.poll != null) {
+            // impl3 B-05：投票落盘。results 必须非空壳（serialize 直接解引用），
+            // 且 flags FLAG_1/FLAG_2 不自动回写，不置则重启后票数清零。
+            normalizePollMedia(params.poll);
+            message.media = params.poll;
+        } else if (params.todo != null) {
+            // impl3 B-05：待办落盘。completions 靠 flags FLAG_0 才序列化。
+            if (params.todo.completions == null) {
+                params.todo.completions = new ArrayList<>();
+            }
+            params.todo.flags |= 1;
+            message.media = params.todo;
+        } else if (params.game != null) {
+            // impl3 B-05：游戏静态卡落盘（点击走 sendCallback 本地提示）。
+            normalizeGame(params.game);
+            TLRPC.TL_messageMediaGame media = new TLRPC.TL_messageMediaGame();
+            media.game = params.game;
+            message.media = media;
+        } else if (params.invoice != null) {
+            // impl3 B-05：发票静态卡落盘（支付按钮走 sendCallback 本地提示）。
+            if (params.invoice.title == null) {
+                params.invoice.title = "";
+            }
+            if (params.invoice.description == null) {
+                params.invoice.description = "";
+            }
+            if (params.invoice.currency == null) {
+                params.invoice.currency = "";
+            }
+            if (params.invoice.start_param == null) {
+                params.invoice.start_param = "";
+            }
+            message.media = params.invoice;
+        } else if (params.mediaWebPage != null && params.mediaWebPage.webpage != null) {
+            message.media = params.mediaWebPage;
+        } else if (params.webPage != null) {
+            // impl3：带链接预览的文本，预览卡一并落盘（原文本分支会丢卡）。
+            TLRPC.TL_messageMediaWebPage media = new TLRPC.TL_messageMediaWebPage();
+            media.webpage = params.webPage;
+            message.media = media;
+        } else if (params.richMessage != null) {
+            // impl3：富文本落盘（原生形态 media 空 + rich_message，flags2 FLAG_13）。
+            message.media = new TLRPC.TL_messageMediaEmpty();
+            message.rich_message = params.richMessage;
+            message.flags2 |= 8192;
         } else {
+            // impl3 B-05 兜底：未识别载荷不许静默吞，至少给用户可见提示。
+            Toast.makeText(ApplicationLoader.applicationContext,
+                    "本地模式不支持发送此类消息", Toast.LENGTH_SHORT).show();
             return;
         }
         message.flags |= 0x200; // FLAG_9 has media
@@ -922,8 +1002,12 @@ public class LocalMode {
 
     /** 通话选时长：预设档 + 自定义秒数，确认即落记录。 */
     public void showCallDurationDialog(BaseFragment fragment, long dialogId, boolean video) {
-        Activity activity = fragment != null ? fragment.getParentActivity() : null;
-        if (activity == null) {
+        showCallDurationDialog(fragment != null ? fragment.getParentActivity() : null, dialogId, video);
+    }
+
+    // impl3：VoIPHelper 总闸只有 Activity 上下文（无 fragment），补此重载。
+    public void showCallDurationDialog(Activity activity, long dialogId, boolean video) {
+        if (activity == null || activity.isFinishing()) {
             return;
         }
         final int[] presets = dialogId < 0
@@ -2145,6 +2229,139 @@ public class LocalMode {
         }
     }
 
+    // ==================================================================
+    // offline-audit impl2 第二层：贴纸种子（复用图标注册表）
+    // AnimatedEmoji/HotCherry 及用户导入包的注册表文档直接组装成
+    // TL_messages_stickerSet，供 MediaDataController 本地 loadStickers
+    // 合并进贴纸面板；文件已由 registerIconFile 落 iconDir 并预置
+    // FileLoader 缓存路径，渲染/发送走原生 document 路径。
+    // set id 用 LOCAL_ID_BASE+8亿段按包名稳定派生，不与用户/群/
+    // 文档 id 段（+9亿）冲突；重启后同一包 id 不变，卸载记录可持久。
+    // ==================================================================
+    private boolean stickerSeedCacheRestored;
+
+    public static long localStickerSetId(String packName) {
+        return LOCAL_ID_BASE + 800_000_000L + (packName != null ? (packName.hashCode() & 0xFFFFFF) : 0);
+    }
+
+    public ArrayList<TLRPC.TL_messages_stickerSet> buildLocalStickerSets() {
+        ArrayList<TLRPC.TL_messages_stickerSet> result = new ArrayList<>();
+        try {
+            JSONObject registry = loadIconRegistry();
+            JSONObject docs = registry.getJSONObject("docs");
+            JSONArray packs = registry.getJSONArray("packs");
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.getJSONObject(i);
+                JSONArray docIds = pack.optJSONArray("docIds");
+                if (docIds == null || docIds.length() == 0) {
+                    continue;
+                }
+                String packName = pack.optString("name", "local" + i);
+                long setId = localStickerSetId(packName);
+                TLRPC.TL_messages_stickerSet stickerSet = new TLRPC.TL_messages_stickerSet();
+                TLRPC.TL_stickerSet set = new TLRPC.TL_stickerSet();
+                set.id = setId;
+                set.access_hash = setId;
+                set.title = pack.optString("title", packName);
+                set.short_name = "local_" + packName.toLowerCase(Locale.US);
+                set.installed = true;
+                set.archived = false;
+                set.official = pack.optBoolean("official", false);
+                set.emojis = "emoji".equals(pack.optString("kind"));
+                set.masks = false;
+                set.thumb_dc_id = 2;
+                stickerSet.set = set;
+                HashMap<String, TLRPC.TL_stickerPack> packsByAlt = new HashMap<>();
+                int hash = 0;
+                for (int j = 0; j < docIds.length() && stickerSet.documents.size() < 200; j++) {
+                    long docId = docIds.getLong(j);
+                    JSONObject doc = docs.optJSONObject(String.valueOf(docId));
+                    if (doc == null) {
+                        continue;
+                    }
+                    if (!stickerSeedCacheRestored) {
+                        restoreIconCacheFile(docId, doc);
+                    }
+                    TLRPC.TL_document document = buildIconDocument(docId, doc);
+                    for (int a = 0; a < document.attributes.size(); a++) {
+                        TLRPC.DocumentAttribute attribute = document.attributes.get(a);
+                        if (attribute instanceof TLRPC.TL_documentAttributeSticker
+                                || attribute instanceof TLRPC.TL_documentAttributeCustomEmoji) {
+                            TLRPC.TL_inputStickerSetID input = new TLRPC.TL_inputStickerSetID();
+                            input.id = setId;
+                            input.access_hash = setId;
+                            attribute.stickerset = input;
+                        }
+                    }
+                    stickerSet.documents.add(document);
+                    String alt = doc.optString("alt", "");
+                    if (alt.length() == 0) {
+                        alt = "\u2B50";
+                    }
+                    TLRPC.TL_stickerPack stickerPack = packsByAlt.get(alt);
+                    if (stickerPack == null) {
+                        stickerPack = new TLRPC.TL_stickerPack();
+                        stickerPack.emoticon = alt;
+                        packsByAlt.put(alt, stickerPack);
+                        stickerSet.packs.add(stickerPack);
+                    }
+                    stickerPack.documents.add(docId);
+                    hash = hash * 31 + (int) (docId ^ (docId >>> 32));
+                }
+                if (stickerSet.documents.isEmpty()) {
+                    continue;
+                }
+                set.count = stickerSet.documents.size();
+                set.hash = hash;
+                result.add(stickerSet);
+            }
+            stickerSeedCacheRestored = true;
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    // 按 alt（表情）找注册表文档，供本地反应图标/选择器复用真实动画文件。
+    public TLRPC.Document getLocalIconDocumentByAlt(String alt) {
+        if (alt == null) {
+            return null;
+        }
+        try {
+            String wanted = alt.replace("\uFE0F", "");
+            JSONObject docs = loadIconRegistry().getJSONObject("docs");
+            Iterator<String> keys = docs.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                JSONObject doc = docs.getJSONObject(key);
+                if (wanted.equals(doc.optString("alt", "").replace("\uFE0F", ""))) {
+                    long docId = Long.parseLong(key);
+                    restoreIconCacheFile(docId, doc);
+                    return buildIconDocument(docId, doc);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    public ArrayList<Long> getLocalIconDocumentIds(int limit) {
+        ArrayList<Long> result = new ArrayList<>();
+        try {
+            JSONArray packs = loadIconRegistry().getJSONArray("packs");
+            for (int i = 0; i < packs.length() && result.size() < limit; i++) {
+                JSONArray docIds = packs.getJSONObject(i).optJSONArray("docIds");
+                if (docIds == null) {
+                    continue;
+                }
+                for (int j = 0; j < docIds.length() && result.size() < limit; j++) {
+                    result.add(docIds.getLong(j));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
     public void ensureIconSeededAsync() {
         new Thread(() -> {
             try {
@@ -2687,6 +2904,643 @@ public class LocalMode {
             }
         });
         return view;
+    }
+
+    // ==================================================================
+    // impl3（offline-audit 分片3）：发送/VoIP/文件本地应答收口。
+    // 口径：正 id 落盘 + 调试双勾 / 正常模式 15 秒失败（phase3），
+    // 永不造负 id 发送中、永不等网络回调。
+    // ==================================================================
+
+    /** 无 dialog 上下文的本地不可用提示：正常模式封禁框，调试模式 Toast。 */
+    public void showLocalUnavailable(Activity activity) {
+        if (activity == null || activity.isFinishing()) {
+            return;
+        }
+        if (isNormalMode()) {
+            showBannedDialog(activity);
+        } else {
+            Toast.makeText(activity, "本地模式不可用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    public void showLocalUnavailable(BaseFragment fragment) {
+        showLocalUnavailable(fragment != null ? fragment.getParentActivity() : null);
+    }
+
+    /**
+     * impl3：SendMessagesHelper.sendMessage(SendMessageParams) 本地总闸分发。
+     * 覆盖 audit-C §2.1 参数矩阵全部载荷，未识别载荷在 sendLocalMediaMessage
+     * 兜底提示，绝不静默吞。
+     */
+    public void handleLocalSend(SendMessagesHelper.SendMessageParams params) {
+        if (params == null) {
+            return;
+        }
+        if (params.retryMessageObject != null) {
+            retryLocalMessage(params.retryMessageObject);
+            return;
+        }
+        if (isPlainTextMessage(params)) {
+            if (params.webPage != null) {
+                sendLocalMediaMessage(params);
+            } else if (!trySendLocalDice(params)) {
+                sendLocalTextMessage(params);
+            }
+            return;
+        }
+        sendLocalMediaMessage(params);
+    }
+
+    // impl3 §2.1：骰子/老虎机等 emoji 造 mediaDice 落盘，原生渲染动画与点数。
+    // 点数上限按官方：🎰 1-64，🏀/⚽ 1-5，其余 1-6。
+    private boolean trySendLocalDice(SendMessagesHelper.SendMessageParams params) {
+        String text = params.message;
+        if (text == null || text.length() >= 30 || params.scheduleDate != 0
+                || (params.entities != null && !params.entities.isEmpty())) {
+            return false;
+        }
+        HashSet<String> diceEmojies = MessagesController.getInstance(currentAccount).diceEmojies;
+        if (diceEmojies == null || !diceEmojies.contains(text.replace("\ufe0f", ""))) {
+            return false;
+        }
+        int max = 6;
+        if (text.contains("\uD83C\uDFB0")) { // 🎰
+            max = 64;
+        } else if (text.contains("\uD83C\uDFC0") || text.contains("\u26BD")) { // 🏀 ⚽
+            max = 5;
+        }
+        long dialogId = params.peer;
+        TLRPC.TL_message message = new TLRPC.TL_message();
+        fillMessageHeader(message, dialogId, getSpeaker(dialogId), nowSec());
+        message.message = "";
+        TLRPC.TL_messageMediaDice media = new TLRPC.TL_messageMediaDice();
+        media.emoticon = text;
+        media.value = 1 + (int) (Math.random() * max);
+        message.media = media;
+        message.flags |= 0x200; // FLAG_9 has media
+        applyReply(message, params);
+        putMessageWithAllocatedId(dialogId, message, isNormalMode());
+        return true;
+    }
+
+    // impl3：投票 media 归一化。poll.id 为 0 时补本地 id（sendVote 靠它做 key）；
+    // results 补空壳并按 answers 对齐 voters 行，flags 置 FLAG_1|FLAG_2。
+    private void normalizePollMedia(TLRPC.TL_messageMediaPoll media) {
+        if (media.poll == null) {
+            return;
+        }
+        if (media.poll.id == 0) {
+            media.poll.id = nextLocalDocumentId();
+        }
+        if (media.results == null) {
+            media.results = new TLRPC.TL_pollResults();
+        }
+        if (media.results.results == null) {
+            media.results.results = new ArrayList<>();
+        }
+        if (media.poll.answers != null) {
+            for (TLRPC.PollAnswer answer : media.poll.answers) {
+                if (answer != null && findPollVoters(media, answer.option) == null) {
+                    TLRPC.TL_pollAnswerVoters voters = new TLRPC.TL_pollAnswerVoters();
+                    voters.option = answer.option;
+                    voters.voters = 0;
+                    media.results.results.add(voters);
+                }
+            }
+        }
+        media.results.flags |= 2 | 4; // FLAG_1 results + FLAG_2 total_voters
+    }
+
+    private TLRPC.PollAnswerVoters findPollVoters(TLRPC.TL_messageMediaPoll media, byte[] option) {
+        if (media == null || media.results == null || media.results.results == null || option == null) {
+            return null;
+        }
+        for (TLRPC.PollAnswerVoters voters : media.results.results) {
+            if (voters != null && java.util.Arrays.equals(voters.option, option)) {
+                return voters;
+            }
+        }
+        return null;
+    }
+
+    // impl3：TL_game.serialize 无条件写 photo/short_name/title/description，补非空。
+    private void normalizeGame(TLRPC.TL_game game) {
+        if (game.id == 0) {
+            game.id = nextLocalDocumentId();
+            game.access_hash = game.id;
+        }
+        if (game.short_name == null) {
+            game.short_name = "";
+        }
+        if (game.title == null) {
+            game.title = game.short_name;
+        }
+        if (game.description == null) {
+            game.description = "";
+        }
+        if (game.photo == null) {
+            game.photo = new TLRPC.TL_photoEmpty();
+        }
+        if (game.document == null) {
+            game.flags &= ~1; // FLAG_0 document
+        }
+    }
+
+    /** impl3 B-01：转发本地落盘。逐条深拷贝，正 id 分配，不造负 id 发送中。 */
+    public void forwardLocalMessages(ArrayList<MessageObject> messages, long peer,
+                                     boolean forwardFromMyName, boolean hideCaption,
+                                     int scheduleDate, MessageObject replyToTopMsg) {
+        if (messages == null || peer == 0) {
+            return;
+        }
+        HashMap<Long, Long> groupedMap = new HashMap<>();
+        for (MessageObject msgObj : messages) {
+            if (msgObj == null || msgObj.messageOwner == null
+                    || !(msgObj.messageOwner instanceof TLRPC.TL_message)) {
+                continue;
+            }
+            TLRPC.Message src = msgObj.messageOwner;
+            TLRPC.Message copy = TLObject.deepCopy(src, TLRPC.Message::TLdeserialize);
+            if (copy == null) {
+                continue;
+            }
+            // 深拷贝走 TL 序列化，custom 字段不随行，逐个重置/回填。
+            copy.attachPath = src.attachPath != null ? src.attachPath : "";
+            copy.params = null;
+            copy.random_id = 0;
+            copy.local_id = 0;
+            copy.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+            copy.dialog_id = peer;
+            copy.peer_id = peerForDialog(peer);
+            copy.date = scheduleDate != 0 ? scheduleDate : nowSec();
+            long fromUserId = getSpeaker(peer);
+            TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+            from.user_id = fromUserId;
+            copy.from_id = from;
+            copy.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+            copy.out = fromUserId == selfId();
+            copy.unread = false;
+            if (forwardFromMyName) {
+                copy.fwd_from = null;
+                copy.flags &= ~TLRPC.MESSAGE_FLAG_FWD;
+            } else if (copy.fwd_from == null) {
+                TLRPC.TL_messageFwdHeader header = new TLRPC.TL_messageFwdHeader();
+                header.flags |= 1 | 4; // from_id + channel_post
+                header.from_id = src.from_id != null ? src.from_id : src.peer_id;
+                header.channel_post = src.id;
+                header.date = src.date;
+                copy.fwd_from = header;
+                copy.flags |= TLRPC.MESSAGE_FLAG_FWD;
+            }
+            if (hideCaption && copy.media != null
+                    && !(copy.media instanceof TLRPC.TL_messageMediaEmpty)) {
+                copy.message = "";
+                copy.entities = new ArrayList<>();
+                copy.flags &= ~128; // FLAG_7 entities
+            }
+            if (copy.message == null) {
+                copy.message = "";
+            }
+            if (replyToTopMsg != null) {
+                TLRPC.TL_messageReplyHeader reply = new TLRPC.TL_messageReplyHeader();
+                reply.flags |= 16;
+                reply.reply_to_msg_id = replyToTopMsg.getId();
+                copy.reply_to = reply;
+                copy.flags |= 8; // FLAG_3 reply
+            } else {
+                copy.reply_to = null;
+                copy.flags &= ~8;
+            }
+            // 转发副本不带原消息的反应/浏览/编辑标记。
+            copy.reactions = null;
+            copy.flags &= ~1048576; // FLAG_20 reactions
+            copy.views = 0;
+            copy.forwards = 0;
+            copy.flags &= ~1024; // FLAG_10 views
+            copy.edit_date = 0;
+            copy.flags &= ~32768; // FLAG_15 edit_date
+            if (copy.grouped_id != 0) {
+                Long mapped = groupedMap.get(copy.grouped_id);
+                if (mapped == null) {
+                    mapped = nextLocalDocumentId();
+                    groupedMap.put(copy.grouped_id, mapped);
+                }
+                copy.grouped_id = mapped;
+                copy.flags |= 131072; // FLAG_17 grouped
+            }
+            if (copy.media instanceof TLRPC.TL_messageMediaPoll) {
+                normalizePollMedia((TLRPC.TL_messageMediaPoll) copy.media);
+            }
+            putMessageWithAllocatedId(peer, copy, isNormalMode());
+        }
+    }
+
+    // impl3：已落盘消息原地更新的统一收尾（编辑/投票/待办/反应共用）。
+    private void persistMessageObject(MessageObject messageObject) {
+        if (messageObject == null || messageObject.messageOwner == null) {
+            return;
+        }
+        ArrayList<TLRPC.Message> messages = new ArrayList<>();
+        messages.add(messageObject.messageOwner);
+        MessagesStorage.getInstance(currentAccount).putMessages(messages, true, false, false, 0,
+                messageObject.scheduled ? 1 : 0, 0);
+        ArrayList<MessageObject> objects = new ArrayList<>();
+        objects.add(messageObject);
+        NotificationCenter.getInstance(currentAccount).postNotificationName(
+                NotificationCenter.replaceMessagesObjects, messageObject.getDialogId(), objects);
+        refreshDialogPreview(messageObject.getDialogId());
+    }
+
+    private void finishLocalEdit(MessageObject messageObject) {
+        TLRPC.Message message = messageObject.messageOwner;
+        message.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+        message.edit_date = nowSec();
+        message.flags |= 32768; // FLAG_15 edit_date
+        if (message.params != null) {
+            message.params.remove("prevMedia");
+        }
+        messageObject.caption = null;
+        messageObject.type = -1;
+        messageObject.setType();
+        persistMessageObject(messageObject);
+    }
+
+    /**
+     * impl3 B-02：原生媒体编辑本地落盘（换图/换文件/投票加选项/改 caption）。
+     * 原生链乐观改内存后等上传+editMessage 回调清 EDITING 态，本地直接定稿。
+     */
+    public void editLocalMessageNative(MessageObject messageObject,
+                                       TLRPC.TL_inputPollAnswer pollToAddOption,
+                                       TLRPC.TL_photo photo, TLRPC.TL_document document,
+                                       String path, boolean hasMediaSpoilers) {
+        if (messageObject == null || messageObject.messageOwner == null) {
+            return;
+        }
+        TLRPC.Message message = messageObject.messageOwner;
+        if (pollToAddOption != null && message.media instanceof TLRPC.TL_messageMediaPoll) {
+            TLRPC.TL_messageMediaPoll media = (TLRPC.TL_messageMediaPoll) message.media;
+            TLRPC.TL_pollAnswer answer = new TLRPC.TL_pollAnswer();
+            if (pollToAddOption.text != null) {
+                answer.text = pollToAddOption.text;
+            }
+            answer.option = pollToAddOption.option != null ? pollToAddOption.option : new byte[0];
+            if (photo != null) {
+                TLRPC.TL_messageMediaPhoto answerMedia = new TLRPC.TL_messageMediaPhoto();
+                answerMedia.flags |= 3;
+                answerMedia.photo = photo;
+                answerMedia.spoiler = hasMediaSpoilers;
+                answer.media = answerMedia;
+                if (path != null && path.length() > 0) {
+                    message.attachPath = path;
+                }
+            } else if (document != null) {
+                TLRPC.TL_messageMediaDocument answerMedia = new TLRPC.TL_messageMediaDocument();
+                answerMedia.flags |= 3;
+                answerMedia.document = document;
+                answerMedia.spoiler = hasMediaSpoilers;
+                answer.media = answerMedia;
+                if (path != null && path.length() > 0) {
+                    message.attachPath = path;
+                }
+            }
+            if (media.poll.answers == null) {
+                media.poll.answers = new ArrayList<>();
+            }
+            media.poll.answers.add(answer);
+            normalizePollMedia(media);
+        } else if (photo != null) {
+            TLRPC.TL_messageMediaPhoto media = new TLRPC.TL_messageMediaPhoto();
+            media.flags |= 3;
+            media.photo = photo;
+            media.spoiler = hasMediaSpoilers;
+            message.media = media;
+            message.flags |= 0x200;
+            if (path != null && path.length() > 0) {
+                message.attachPath = path;
+            } else if (photo.sizes != null && !photo.sizes.isEmpty()) {
+                TLRPC.FileLocation location = photo.sizes.get(photo.sizes.size() - 1).location;
+                if (location != null) {
+                    message.attachPath = FileLoader.getInstance(currentAccount)
+                            .getPathToAttach(location, true).toString();
+                }
+            }
+        } else if (document != null) {
+            TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+            media.flags |= 3;
+            media.document = document;
+            media.spoiler = hasMediaSpoilers;
+            message.media = media;
+            message.flags |= 0x200;
+            message.attachPath = path != null ? path : "";
+            if (document.id == 0) {
+                document.id = nextLocalDocumentId();
+                document.access_hash = document.id;
+                if (document.file_reference == null) {
+                    document.file_reference = new byte[0];
+                }
+            }
+        }
+        if (messageObject.editingMessage != null) {
+            message.message = messageObject.editingMessage.toString();
+            message.entities = messageObject.editingMessageEntities;
+            applyEntities(message, messageObject.getDialogId());
+        }
+        finishLocalEdit(messageObject);
+    }
+
+    /** impl3 B-02：原生文本编辑本地落盘（含定时改期，口径同发送）。 */
+    public void editLocalMessageTextNative(MessageObject messageObject, String newText,
+                                           ArrayList<TLRPC.MessageEntity> entities,
+                                           int scheduleDate) {
+        if (messageObject == null || messageObject.messageOwner == null) {
+            return;
+        }
+        TLRPC.Message message = messageObject.messageOwner;
+        if (newText != null) {
+            message.message = newText;
+        }
+        if (entities != null) {
+            message.entities = entities;
+        }
+        applyEntities(message, messageObject.getDialogId());
+        if (scheduleDate != 0) {
+            message.date = scheduleDate;
+        }
+        finishLocalEdit(messageObject);
+    }
+
+    /** impl3 B-02：富文本编辑本地落盘，不置 EDITING 态等回调。 */
+    public void editLocalRichMessage(MessageObject messageObject, Object richMessage) {
+        if (messageObject == null || messageObject.messageOwner == null || richMessage == null) {
+            return;
+        }
+        messageObject.messageOwner.rich_message = (org.telegram.tgnet.tl.TL_iv.RichMessage) richMessage;
+        messageObject.messageOwner.flags2 |= 8192; // flags2 FLAG_13 rich_message
+        finishLocalEdit(messageObject);
+    }
+
+    /** impl3：删除投票选项本地落盘。 */
+    public void deleteLocalPollOption(MessageObject messageObject, byte[] option) {
+        if (messageObject == null || messageObject.messageOwner == null || option == null
+                || !(messageObject.messageOwner.media instanceof TLRPC.TL_messageMediaPoll)) {
+            return;
+        }
+        TLRPC.TL_messageMediaPoll media = (TLRPC.TL_messageMediaPoll) messageObject.messageOwner.media;
+        if (media.poll != null && media.poll.answers != null) {
+            for (int i = media.poll.answers.size() - 1; i >= 0; i--) {
+                TLRPC.PollAnswer answer = media.poll.answers.get(i);
+                if (answer != null && java.util.Arrays.equals(answer.option, option)) {
+                    media.poll.answers.remove(i);
+                }
+            }
+        }
+        if (media.results != null && media.results.results != null) {
+            for (int i = media.results.results.size() - 1; i >= 0; i--) {
+                TLRPC.PollAnswerVoters voters = media.results.results.get(i);
+                if (voters != null && java.util.Arrays.equals(voters.option, option)) {
+                    media.results.results.remove(i);
+                }
+            }
+        }
+        finishLocalEdit(messageObject);
+    }
+
+    /** impl3：投票本地落盘（chosen + 计数 + total_voters），不清 waiting 表——根本不入表。 */
+    public void voteLocal(MessageObject messageObject, ArrayList<TLRPC.PollAnswer> answers) {
+        if (messageObject == null || messageObject.messageOwner == null
+                || !(messageObject.messageOwner.media instanceof TLRPC.TL_messageMediaPoll)) {
+            return;
+        }
+        TLRPC.TL_messageMediaPoll media = (TLRPC.TL_messageMediaPoll) messageObject.messageOwner.media;
+        normalizePollMedia(media);
+        HashSet<String> chosenKeys = new HashSet<>();
+        if (answers != null) {
+            for (TLRPC.PollAnswer answer : answers) {
+                if (answer != null && answer.option != null) {
+                    chosenKeys.add(java.util.Arrays.toString(answer.option));
+                }
+            }
+        }
+        boolean wasVoted = false;
+        boolean nowVoted = !chosenKeys.isEmpty();
+        for (TLRPC.PollAnswerVoters voters : media.results.results) {
+            boolean wasChosen = voters.chosen;
+            boolean nowChosen = chosenKeys.contains(java.util.Arrays.toString(voters.option));
+            if (wasChosen) {
+                wasVoted = true;
+            }
+            if (nowChosen && !wasChosen) {
+                voters.voters++;
+            } else if (!nowChosen && wasChosen) {
+                voters.voters = Math.max(0, voters.voters - 1);
+            }
+            voters.chosen = nowChosen;
+            voters.flags = nowChosen ? (voters.flags | 1) : (voters.flags & ~1);
+        }
+        if (nowVoted && !wasVoted) {
+            media.results.total_voters++;
+        } else if (!nowVoted && wasVoted) {
+            media.results.total_voters = Math.max(0, media.results.total_voters - 1);
+        }
+        persistMessageObject(messageObject);
+    }
+
+    /** impl3：待办勾选本地落盘（内存与库同改，不走 storage.toggleTodo 防双翻）。 */
+    public void toggleTodoLocal(long sendAs, MessageObject messageObject,
+                                TLRPC.TodoItem task, boolean enabled) {
+        if (messageObject == null || messageObject.messageOwner == null || task == null
+                || !(messageObject.messageOwner.media instanceof TLRPC.TL_messageMediaToDo)) {
+            return;
+        }
+        TLRPC.TL_messageMediaToDo media = (TLRPC.TL_messageMediaToDo) messageObject.messageOwner.media;
+        if (media.completions == null) {
+            media.completions = new ArrayList<>();
+        }
+        long by = sendAs != 0 ? sendAs : getSpeaker(messageObject.getDialogId());
+        MessageObject.toggleTodo(currentAccount, by, media, task.id, enabled, nowSec());
+        persistMessageObject(messageObject);
+    }
+
+    /** impl3 B-04：表情回应本地落盘（计数 + chosen），重启不丢。 */
+    public void applyLocalReactions(MessageObject messageObject,
+                                    ArrayList<TLRPC.Reaction> reactions) {
+        if (messageObject == null || messageObject.messageOwner == null) {
+            return;
+        }
+        TLRPC.Message message = messageObject.messageOwner;
+        if (message.reactions == null) {
+            message.reactions = new TLRPC.TL_messageReactions();
+        }
+        if (message.reactions.results == null) {
+            message.reactions.results = new ArrayList<>();
+        }
+        ArrayList<TLRPC.ReactionCount> results = message.reactions.results;
+        for (TLRPC.ReactionCount count : results) {
+            if (count.chosen && !containsReaction(reactions, count.reaction)) {
+                count.count = Math.max(0, count.count - 1);
+                count.chosen = false;
+                count.flags &= ~1;
+            }
+        }
+        if (reactions != null) {
+            for (TLRPC.Reaction reaction : reactions) {
+                TLRPC.ReactionCount found = null;
+                for (TLRPC.ReactionCount count : results) {
+                    if (reactionsEqual(count.reaction, reaction)) {
+                        found = count;
+                        break;
+                    }
+                }
+                if (found == null) {
+                    found = new TLRPC.TL_reactionCount();
+                    found.reaction = reaction;
+                    found.count = 0;
+                    results.add(found);
+                }
+                if (!found.chosen) {
+                    found.count++;
+                    found.chosen = true;
+                    found.flags |= 1;
+                    found.chosen_order = 0;
+                }
+            }
+        }
+        for (int i = results.size() - 1; i >= 0; i--) {
+            if (results.get(i).count <= 0) {
+                results.remove(i);
+            }
+        }
+        if (results.isEmpty()) {
+            message.reactions = null;
+            message.flags &= ~1048576; // FLAG_20 reactions
+        } else {
+            message.flags |= 1048576;
+        }
+        persistMessageObject(messageObject);
+    }
+
+    private boolean containsReaction(ArrayList<TLRPC.Reaction> reactions, TLRPC.Reaction target) {
+        if (reactions == null) {
+            return false;
+        }
+        for (TLRPC.Reaction reaction : reactions) {
+            if (reactionsEqual(reaction, target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean reactionsEqual(TLRPC.Reaction a, TLRPC.Reaction b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a instanceof TLRPC.TL_reactionEmoji && b instanceof TLRPC.TL_reactionEmoji) {
+            String ea = ((TLRPC.TL_reactionEmoji) a).emoticon;
+            String eb = ((TLRPC.TL_reactionEmoji) b).emoticon;
+            return ea != null && ea.equals(eb);
+        }
+        if (a instanceof TLRPC.TL_reactionCustomEmoji && b instanceof TLRPC.TL_reactionCustomEmoji) {
+            return ((TLRPC.TL_reactionCustomEmoji) a).document_id
+                    == ((TLRPC.TL_reactionCustomEmoji) b).document_id;
+        }
+        return false;
+    }
+
+    /**
+     * impl3 §2.4：失败/卡住消息重发本地处理。
+     * 正 id 失败条原地重置：调试双勾、正常模式重新 15 秒失败；
+     * 负 id 卡住条（旧转发/截图造的）深拷贝转正 id 落盘并删旧行，
+     * 冷启动 unsent 重放走同一路，不再卡死。
+     */
+    public boolean retryLocalMessage(MessageObject messageObject) {
+        if (messageObject == null || messageObject.messageOwner == null) {
+            return false;
+        }
+        TLRPC.Message message = messageObject.messageOwner;
+        long dialogId = messageObject.getDialogId();
+        if (message.action instanceof TLRPC.TL_messageActionGramTransfer
+                || message.action instanceof TLRPC.TL_messageEncryptedAction) {
+            return false;
+        }
+        if (messageObject.isEditing() || message.send_state == MessageObject.MESSAGE_SEND_STATE_EDITING) {
+            editLocalMessageNative(messageObject, null, null, null, null, false);
+            return true;
+        }
+        if (message.id >= 0) {
+            if (isNormalMode()) {
+                message.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING;
+                message.unread = true;
+                persistMessageObject(messageObject);
+                scheduleBannedFail(message);
+            } else {
+                message.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+                persistMessageObject(messageObject);
+                if (message.out) {
+                    pushOutbox(dialogId, message.id);
+                }
+            }
+            return true;
+        }
+        TLRPC.Message copy = TLObject.deepCopy(message, TLRPC.Message::TLdeserialize);
+        if (copy == null) {
+            return false;
+        }
+        copy.attachPath = message.attachPath != null ? message.attachPath : "";
+        copy.params = null;
+        copy.random_id = 0;
+        copy.local_id = 0;
+        copy.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+        copy.dialog_id = dialogId;
+        copy.date = nowSec();
+        int oldId = message.id;
+        ArrayList<Integer> deleteIds = new ArrayList<>();
+        deleteIds.add(oldId);
+        MessagesStorage.getInstance(currentAccount)
+                .markMessagesAsDeleted(dialogId, deleteIds, false, false, 0, 0);
+        NotificationCenter.getInstance(currentAccount).postNotificationName(
+                NotificationCenter.messagesDeleted, deleteIds, 0L, false);
+        putMessageWithAllocatedId(dialogId, copy, isNormalMode());
+        return true;
+    }
+
+    /** impl3：截图通知本地落盘（正 id 服务消息，不卡发送中）。 */
+    public void addLocalScreenshotMessage(long dialogId, int replyToMsgId) {
+        TLRPC.TL_messageService message = new TLRPC.TL_messageService();
+        fillMessageHeader(message, dialogId, selfId(), nowSec());
+        message.action = new TLRPC.TL_messageActionScreenshotTaken();
+        if (replyToMsgId != 0) {
+            TLRPC.TL_messageReplyHeader reply = new TLRPC.TL_messageReplyHeader();
+            reply.flags |= 16;
+            reply.reply_to_msg_id = replyToMsgId;
+            message.reply_to = reply;
+            message.flags |= 8;
+        }
+        putMessageWithAllocatedId(dialogId, message);
+    }
+
+    /** impl3：sendGame 本地落盘（inputMediaGame 只有 id/short_name，补静态卡）。 */
+    public void sendLocalGameMessage(long dialogId, TLRPC.TL_inputMediaGame inputGame) {
+        if (dialogId == 0 || inputGame == null) {
+            return;
+        }
+        TLRPC.TL_game game = new TLRPC.TL_game();
+        if (inputGame.id instanceof TLRPC.TL_inputGameShortName) {
+            game.short_name = ((TLRPC.TL_inputGameShortName) inputGame.id).short_name;
+        } else if (inputGame.id instanceof TLRPC.TL_inputGameID) {
+            game.id = ((TLRPC.TL_inputGameID) inputGame.id).id;
+            game.access_hash = ((TLRPC.TL_inputGameID) inputGame.id).access_hash;
+        }
+        normalizeGame(game);
+        TLRPC.TL_message message = new TLRPC.TL_message();
+        fillMessageHeader(message, dialogId, getSpeaker(dialogId), nowSec());
+        message.message = "";
+        TLRPC.TL_messageMediaGame media = new TLRPC.TL_messageMediaGame();
+        media.game = game;
+        message.media = media;
+        message.flags |= 0x200;
+        putMessageWithAllocatedId(dialogId, message, isNormalMode());
     }
 
     // ------------------------------------------------------------------
