@@ -351,6 +351,14 @@ public class ContactsController extends BaseController {
     public void checkInviteText() {
         SharedPreferences preferences = MessagesController.getMainSettings(currentAccount);
         inviteLink = preferences.getString("invitelink", null);
+        if (getUserConfig().isLocalMode()) {
+            // offline-audit #192: prefs/default link is final, no fetch.
+            updatingInviteLink = false;
+            if (inviteLink == null) {
+                inviteLink = "https://telegram.org/dl";
+            }
+            return;
+        }
         int time = preferences.getInt("invitelinktime", 0);
         if (!updatingInviteLink && (inviteLink == null || Math.abs(System.currentTimeMillis() / 1000 - time) >= 86400)) {
             updatingInviteLink = true;
@@ -493,6 +501,41 @@ public class ContactsController extends BaseController {
     }
 
     public void deleteAllContacts(final Runnable runnable) {
+        if (getUserConfig().isLocalMode()) {
+            // offline-audit #193: clear local contacts (skip system account).
+            contactsBookSPhones.clear();
+            contactsBook.clear();
+            completedRequestsCount = 0;
+            migratingContacts = false;
+            contactsSyncInProgress = false;
+            contactsLoaded = false;
+            loadingContacts = false;
+            contactsBookLoaded = false;
+            lastContactsVersions = "";
+            AndroidUtilities.runOnUIThread(() -> {
+                getMessagesStorage().putCachedPhoneBook(new HashMap<>(), false, true);
+                getMessagesStorage().putContacts(new ArrayList<>(), true);
+                phoneBookContacts.clear();
+                contacts.clear();
+                contactsDict.clear();
+                usersSectionsDict.clear();
+                usersMutualSectionsDict.clear();
+                sortedUsersSectionsArray.clear();
+                phoneBookSectionsDict.clear();
+                phoneBookSectionsArray.clear();
+                phoneBookByShortPhones.clear();
+                delayedContactsUpdate.clear();
+                sortedUsersMutualSectionsArray.clear();
+                contactsByPhone.clear();
+                contactsByShortPhone.clear();
+                getNotificationCenter().postNotificationName(NotificationCenter.contactsDidLoad);
+                loadContacts(false, 0);
+                if (runnable != null) {
+                    runnable.run();
+                }
+            });
+            return;
+        }
         resetImportedContacts();
         TLRPC.TL_contacts_deleteContacts req = new TLRPC.TL_contacts_deleteContacts();
         for (int a = 0, size = contacts.size(); a < size; a++) {
@@ -1317,10 +1360,11 @@ public class ContactsController extends BaseController {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("new phone book contacts " + newPhonebookContacts + " serverContactsInPhonebook " + serverContactsInPhonebook + " totalContacts " + contactsByPhone.size());
                     }
-                    if (checkType != 0) {
+                    if (checkType != 0 && !getUserConfig().isLocalMode()) {
                         AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.hasNewContactsToImport, checkType, contactHashMap, first, schedule));
                         return;
-                    } else if (canceled) {
+                    } else if (canceled || getUserConfig().isLocalMode()) {
+                        // offline-audit #195: merge phonebook locally, no server import.
                         Utilities.stageQueue.postRunnable(() -> {
                             contactsBookSPhones = contactsBookShort;
                             contactsBook = contactsMap;
@@ -2620,6 +2664,49 @@ public class ContactsController extends BaseController {
             req.id.add(inputUser);
         }
         String userName = users.get(0).first_name;
+        if (getUserConfig().isLocalMode()) {
+            // offline-audit #198: same local removal as the success callback.
+            getMessagesStorage().deleteContacts(uids);
+            Utilities.phoneBookQueue.postRunnable(() -> {
+                for (TLRPC.User user : users) {
+                    deleteContactFromPhoneBook(user.id);
+                }
+            });
+            for (int a = 0; a < users.size(); a++) {
+                TLRPC.User user = users.get(a);
+                if (TextUtils.isEmpty(user.phone)) {
+                    continue;
+                }
+                getMessagesStorage().applyPhoneBookUpdates(user.phone, "");
+                Contact contact = contactsBookSPhones.get(user.phone);
+                if (contact != null) {
+                    int index = contact.shortPhones.indexOf(user.phone);
+                    if (index != -1) {
+                        contact.phoneDeleted.set(index, 1);
+                    }
+                }
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                boolean remove = false;
+                for (TLRPC.User user : users) {
+                    TLRPC.TL_contact contact = contactsDict.get(user.id);
+                    if (contact != null) {
+                        remove = true;
+                        contacts.remove(contact);
+                        contactsDict.remove(user.id);
+                    }
+                }
+                if (remove) {
+                    buildContactsSectionsArrays(false);
+                }
+                getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME);
+                getNotificationCenter().postNotificationName(NotificationCenter.contactsDidLoad);
+                if (showBulletin) {
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_ERROR, LocaleController.formatString("DeletedFromYourContacts", R.string.DeletedFromYourContacts, userName));
+                }
+            });
+            return;
+        }
         getConnectionsManager().sendRequest(req, (response, error) -> {
             if (error != null) {
                 return;
@@ -2670,6 +2757,15 @@ public class ContactsController extends BaseController {
     }
 
     private void reloadContactsStatuses() {
+        if (getUserConfig().isLocalMode()) {
+            // offline-audit #199: statuses already local; clear pending flag.
+            saveContactsLoadTime();
+            SharedPreferences preferences = MessagesController.getMainSettings(currentAccount);
+            preferences.edit().remove("needGetStatuses").commit();
+            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(
+                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_STATUS));
+            return;
+        }
         saveContactsLoadTime();
         getMessagesController().clearFullUsers();
         SharedPreferences preferences = MessagesController.getMainSettings(currentAccount);
@@ -2713,7 +2809,22 @@ public class ContactsController extends BaseController {
         });
     }
 
+    private ArrayList<TLRPC.PrivacyRule> localDefaultPrivacyRules() {
+        ArrayList<TLRPC.PrivacyRule> rules = new ArrayList<>();
+        rules.add(new TLRPC.TL_privacyValueAllowAll());
+        return rules;
+    }
+
     public void loadGlobalPrivacySetting() {
+        if (getUserConfig().isLocalMode()) {
+            // offline-audit #200: default global privacy settings.
+            if (globalPrivacySettings == null) {
+                globalPrivacySettings = new TLRPC.TL_globalPrivacySettings();
+            }
+            loadingGlobalSettings = 2;
+            getNotificationCenter().postNotificationName(NotificationCenter.privacyRulesUpdated);
+            return;
+        }
         if (loadingGlobalSettings == 0) {
             loadingGlobalSettings = 1;
             TL_account.getGlobalPrivacySettings req = new TL_account.getGlobalPrivacySettings();
@@ -2733,6 +2844,31 @@ public class ContactsController extends BaseController {
         loadPrivacySettings(false);
     }
     public void loadPrivacySettings(boolean force) {
+        if (getUserConfig().isLocalMode()) {
+            // offline-audit #201/#202: local defaults, all loading flags done.
+            if (deleteAccountTTL == 0) {
+                deleteAccountTTL = 365;
+            }
+            loadingDeleteInfo = 2;
+            loadGlobalPrivacySetting();
+            if (lastseenPrivacyRules == null) lastseenPrivacyRules = localDefaultPrivacyRules();
+            if (groupPrivacyRules == null) groupPrivacyRules = localDefaultPrivacyRules();
+            if (callPrivacyRules == null) callPrivacyRules = localDefaultPrivacyRules();
+            if (p2pPrivacyRules == null) p2pPrivacyRules = localDefaultPrivacyRules();
+            if (profilePhotoPrivacyRules == null) profilePhotoPrivacyRules = localDefaultPrivacyRules();
+            if (bioPrivacyRules == null) bioPrivacyRules = localDefaultPrivacyRules();
+            if (musicPrivacyRules == null) musicPrivacyRules = localDefaultPrivacyRules();
+            if (forwardsPrivacyRules == null) forwardsPrivacyRules = localDefaultPrivacyRules();
+            if (phonePrivacyRules == null) phonePrivacyRules = localDefaultPrivacyRules();
+            if (addedByPhonePrivacyRules == null) addedByPhonePrivacyRules = localDefaultPrivacyRules();
+            if (birthdayPrivacyRules == null) birthdayPrivacyRules = localDefaultPrivacyRules();
+            if (giftsPrivacyRules == null) giftsPrivacyRules = localDefaultPrivacyRules();
+            if (noPaidMessagesPrivacyRules == null) noPaidMessagesPrivacyRules = localDefaultPrivacyRules();
+            if (voiceMessagesRules == null) voiceMessagesRules = localDefaultPrivacyRules();
+            java.util.Arrays.fill(loadingPrivacyInfo, 2);
+            getNotificationCenter().postNotificationName(NotificationCenter.privacyRulesUpdated);
+            return;
+        }
         if (loadingDeleteInfo == 0) {
             loadingDeleteInfo = 1;
             TL_account.getAccountTTL req = new TL_account.getAccountTTL();
