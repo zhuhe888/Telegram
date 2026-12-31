@@ -615,7 +615,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     private final static int delete_group = 45;
     private final static int enable_no_forwards = 46;
     private final static int disable_no_forwards = 47;
-    private final static int send_money = 48;
+        private final static int send_money = 48;
+        // fix-phase2bugs：资料页三点菜单编辑正门，仅调试开时添加。
+        private final static int local_edit_contact = 49;
+        private final static int local_edit_group = 50;
 
     private Rect rect = new Rect();
 
@@ -2610,11 +2613,19 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                         stopTabsReorder();
                         return;
                     }
-                    finishFragment();
-                } else if (id == block_contact) {
+                        finishFragment();
+                    } else if (id == local_edit_contact || id == local_edit_group) {
+                        showLocalEditProfile();
+                    } else if (id == block_contact) {
                     onBlockContactClicked(false);
-                } else if (id == add_contact) {
-                    TLRPC.User user = getMessagesController().getUser(userId);
+                    } else if (id == add_contact) {
+                        if (isLocalDebug()) {
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount).ensureLocalContact(userId);
+                            updateProfileData(true);
+                            createActionBarMenu(false);
+                            return;
+                        }
+                        TLRPC.User user = getMessagesController().getUser(userId);
                     Bundle args = new Bundle();
                     args.putLong("user_id", user.id);
                     args.putBoolean("addContact", true);
@@ -2628,8 +2639,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     DialogsActivity fragment = new DialogsActivity(args);
                     fragment.setDelegate(ProfileActivity.this);
                     presentFragment(fragment);
-                } else if (id == edit_contact) {
-                    Bundle args = new Bundle();
+                    } else if (id == edit_contact) {
+                        if (isLocalDebug()) {
+                            showLocalEditProfile();
+                            return;
+                        }
+                        Bundle args = new Bundle();
                     args.putLong("user_id", userId);
                     presentFragment(new ContactAddActivity(args, resourcesProvider));
                 } else if (id == delete_contact) {
@@ -2704,8 +2719,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     }
                 } else if (id == report) {
                     ReportBottomSheet.openChat(ProfileActivity.this, getDialogId());
-                } else if (id == edit_channel) {
-                    if (isTopic) {
+                    } else if (id == edit_channel) {
+                        if (isLocalDebug()) {
+                            showLocalEditProfile();
+                            return;
+                        }
+                        if (isTopic) {
                         presentFragment(TopicCreateFragment.create(chatId, topicId));
                     } else {
                         Bundle args = new Bundle();
@@ -2722,8 +2741,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                         }
                         presentFragment(fragment);
                     }
-                } else if (id == edit_profile) {
-                    presentFragment(new UserInfoActivity());
+                    } else if (id == edit_profile) {
+                        if (isLocalDebug()) {
+                            showLocalEditProfile();
+                            return;
+                        }
+                        presentFragment(new UserInfoActivity());
                 } else if (id == invite_to_group) {
                     final TLRPC.User user = getMessagesController().getUser(userId);
                     if (user == null) {
@@ -2871,8 +2894,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                             BulletinFactory.createSaveToGalleryBulletin(ProfileActivity.this, isVideo, null).show();
                         });
                     }
-                } else if (id == edit_info) {
-                    presentFragment(new UserInfoActivity());
+                    } else if (id == edit_info) {
+                        if (isLocalDebug()) {
+                            showLocalEditProfile();
+                            return;
+                        }
+                        presentFragment(new UserInfoActivity());
                 } else if (id == edit_color) {
 //                    if (!getUserConfig().isPremium()) {
 //                        showDialog(new PremiumFeatureBottomSheet(ProfileActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_NAME_COLOR, true));
@@ -2884,8 +2911,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     if (AndroidUtilities.addToClipboard(getMessagesController().linkPrefix + "/" + UserObject.getPublicUsername(user))) {
                         BulletinFactory.of(ProfileActivity.this).createCopyLinkBulletin().show();
                     }
-                } else if (id == set_username) {
-                    presentFragment(new ChangeUsernameActivity());
+                    } else if (id == set_username) {
+                        if (isLocalDebug()) {
+                            showLocalEditProfile();
+                            return;
+                        }
+                        presentFragment(new ChangeUsernameActivity());
                 } else if (id == logout) {
                     presentFragment(new LogoutActivity());
                 } else if (id == set_as_main) {
@@ -3985,8 +4016,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     case ProfileActionsView.KEY_SET_PHOTO:
                         onWriteButtonClick();
                         break;
-                    case ProfileActionsView.KEY_EDIT_INFO:
-                        if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                        case ProfileActionsView.KEY_EDIT_INFO:
+                            if (isLocalDebug()) {
+                                showLocalEditProfile();
+                            } else if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
                             org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(ProfileActivity.this);
                         } else {
                             presentFragment(new UserInfoActivity());
@@ -4618,20 +4651,26 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 showDialog(builder1.create());
             } else if (position == languageRow) {
                 presentFragment(new LanguageSelectActivity());
-            } else if (position == setUsernameRow) {
-                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                } else if (position == setUsernameRow) {
+                    if (isLocalDebug()) {
+                        showLocalEditProfile();
+                    } else if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
                     org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
                 } else {
                     presentFragment(new ChangeUsernameActivity());
                 }
-            } else if (position == bioRow) {
-                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                } else if (position == bioRow) {
+                    if (isLocalDebug()) {
+                        showLocalEditProfile();
+                    } else if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
                     org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
                 } else {
                     presentFragment(new UserInfoActivity());
                 }
-            } else if (position == numberRow) {
-                if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                } else if (position == numberRow) {
+                    if (isLocalDebug()) {
+                        showLocalEditProfile();
+                    } else if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
                     org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
                 } else {
                     presentFragment(new ActionIntroActivity(ActionIntroActivity.ACTION_TYPE_CHANGE_PHONE_NUMBER));
@@ -7180,8 +7219,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.closeSearchByActiveAction);
     }
 
-    private void onWriteButtonClick() {
-        // phase3：正常模式改自己头像弹封禁框（看别人资料的 else 分支不拦）。
+        private void onWriteButtonClick() {
+            if (isLocalDebug() && userId == getUserConfig().getClientUserId()) {
+                showLocalEditProfile();
+                return;
+            }
+            // phase3：正常模式改自己头像弹封禁框（看别人资料的 else 分支不拦）。
         if (userId != 0 && imageUpdater != null && org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
             org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(this);
             return;
@@ -9940,8 +9983,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             setParentActivityTitle(LocaleController.getString(R.string.Settings));
         }
 
-        updateProfileData(true);
-        fixLayout();
+            updateProfileData(true);
+            createActionBarMenu(false);
+            fixLayout();
         if (nameTextView != null) {
             setParentActivityTitle(nameTextView.getText());
         }
@@ -12428,7 +12472,29 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         return color;
     }
 
-    private void createActionBarMenu(boolean animated) {
+        private boolean isLocalDebug() {
+            return getUserConfig().isLocalMode()
+                    && org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount);
+        }
+
+        private void showLocalEditProfile() {
+            if (!isLocalDebug()) {
+                return;
+            }
+            Runnable refresh = () -> {
+                updateProfileData(true);
+                createActionBarMenu(false);
+            };
+            if (chatId != 0) {
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showEditChatDialog(this, chatId, refresh);
+            } else if (userId != 0) {
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showEditUserDialog(this, userId, refresh);
+            }
+        }
+
+        private void createActionBarMenu(boolean animated) {
         if (actionBar == null || otherItem == null) {
             return;
         }
@@ -12448,10 +12514,19 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         boolean giftAction = false;
         boolean streamAction = false;
         boolean voiceChatAction = false;
-        boolean leaveAction = false;
-        boolean addStoryAction = false;
+            boolean leaveAction = false;
+            boolean addStoryAction = false;
 
-        if (userId != 0) {
+            if (isLocalDebug()) {
+                if (chatId != 0) {
+                    otherItem.addSubItem(local_edit_group, R.drawable.msg_edit, "更改群资料");
+                } else if (userId != 0) {
+                    otherItem.addSubItem(local_edit_contact, R.drawable.msg_edit,
+                            userId == getUserConfig().getClientUserId() ? "更改我的资料" : "更改联系人资料");
+                }
+            }
+
+            if (userId != 0) {
             TLRPC.User user = getMessagesController().getUser(userId);
             if (user == null) {
                 return;
