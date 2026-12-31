@@ -511,6 +511,8 @@ public class ChatActivity extends BaseFragment implements
     private HintView2 guestBotHintView;
     private HintView2 bottomSuggestHintView;
     private ChatActivityTopPanelLayout topPanelLayout;
+    // 本地离线模式（phase2 调试模式）：顶部常驻提醒条，显示当前以谁发。
+    private android.widget.TextView localSpeakerBar;
 
     private boolean ignoreItemAnimation;
     private ChatActivityChannelButtonsLayout bottomChannelButtonsLayout;
@@ -1298,6 +1300,9 @@ public class ChatActivity extends BaseFragment implements
 
     public final static int OPTION_VIEW_STATISTICS = 115;
     public final static int OPTION_WELCOME_REVERT = 116;
+    // 本地离线模式（phase2 调试模式）：长按已发消息改内容/改发送时间。
+    public final static int OPTION_LOCAL_EDIT_TEXT = 9903;
+    public final static int OPTION_LOCAL_RETIME = 9904;
     public final static int OPTION_SEND_MONEY = 117;
     public final static int OPTION_STOP_LIVE_LOCATION = 118;
     public final static int OPTION_GIFT_ONCHAIN_OFFER_DECLINE = 119;
@@ -4126,6 +4131,21 @@ public class ChatActivity extends BaseFragment implements
         });
 
         topPanelLayout = new ChatActivityTopPanelLayout(context);
+        if (getUserConfig().isLocalMode()) {
+            // 本地离线模式（phase2 调试模式）：发话人提醒条挂进顶部面板区，
+            // 以非自己身份发送时常驻显示，切回自己/关调试即消失。
+            localSpeakerBar = new android.widget.TextView(context);
+            localSpeakerBar.setTextSize(13);
+            localSpeakerBar.setGravity(Gravity.CENTER);
+            localSpeakerBar.setPadding(dp(12), dp(6), dp(12), dp(6));
+            localSpeakerBar.setTextColor(0xffffffff);
+            localSpeakerBar.setBackgroundColor(0xcc2a7fff);
+            topPanelLayout.addView(localSpeakerBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            topPanelLayout.setPriority(localSpeakerBar, 10);
+            topPanelLayout.setDebugName(localSpeakerBar, "localSpeakerBar");
+            topPanelLayout.setViewVisible(localSpeakerBar, false, false);
+            updateLocalSpeakerBar();
+        }
         topPanelLayout.setOnAnimatedHeightChangedListener(() -> {
             invalidateChatListViewTopPadding();
             invalidateMessagesVisiblePart();
@@ -4138,11 +4158,42 @@ public class ChatActivity extends BaseFragment implements
         avatarContainer = new ChatAvatarContainer(context, this, currentEncryptedChat != null, themeDelegate) {
             @Override
             protected boolean onAvatarClick() {
+                if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                    // 本地离线模式（phase2 调试模式）：点顶栏头像切换发话人——
+                    // 私聊点对方头像切成对方发、再点切回自己；群聊点群头像
+                    // 切回自己（切成员点头像气泡或用菜单选）。
+                    org.telegram.messenger.local.LocalMode localMode =
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+                    long selfId = getUserConfig().getClientUserId();
+                    if (dialog_id > 0 && dialog_id != selfId) {
+                        setLocalSpeakerAndRefresh(localMode.getSpeaker(dialog_id) == dialog_id ? selfId : dialog_id);
+                    } else {
+                        setLocalSpeakerAndRefresh(selfId);
+                    }
+                    return true;
+                }
                 if (currentUser != null && currentUser.linked_community_id != 0) {
                     showDialog(new CommunitySheet(ChatActivity.this, currentUser.linked_community_id));
                     return true;
                 } else if (currentChat != null && currentChat.linked_community_id != 0) {
                     showDialog(new CommunitySheet(ChatActivity.this, currentChat.linked_community_id));
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            protected boolean onAvatarLongClick() {
+                if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                    // 本地离线模式（phase2 调试模式）：长按顶栏头像改资料——
+                    // 私聊改对方、群聊改群资料（名/头像）。
+                    org.telegram.messenger.local.LocalMode localMode =
+                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
+                    if (dialog_id > 0) {
+                        localMode.showEditUserDialog(ChatActivity.this, dialog_id, () -> updateLocalSpeakerBar());
+                    } else if (dialog_id < 0) {
+                        localMode.showEditChatDialog(ChatActivity.this, -dialog_id, null);
+                    }
                     return true;
                 }
                 return false;
@@ -4397,9 +4448,9 @@ public class ChatActivity extends BaseFragment implements
                 });
                 muteItemGap = headerItem.lazilyAddColoredGap();
             }
-            if (getUserConfig().isLocalMode()) {
-                // 本地离线模式（§5.3）：顶栏菜单加一项「以…身份发送」，
-                // 点击分发见 7.3 的 onItemClick 新分支。
+            if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                // 本地离线模式（phase2 调试模式）：顶栏菜单「以…身份发送」
+                // 仅调试开时出现；调试关入口消失（正常模式）。
                 headerItem.lazilyAddSubItem(local_speaker, R.drawable.msg_callback, "以…身份发送");
             }
             if (currentChat != null) {
@@ -10131,8 +10182,32 @@ public class ChatActivity extends BaseFragment implements
         }
         new android.app.AlertDialog.Builder(context)
                 .setTitle("以…身份发送")
-                .setItems(items, (dialog, which) -> localMode.setSpeaker(dialog_id, speakerIds.get(which)))
+                .setItems(items, (dialog, which) -> setLocalSpeakerAndRefresh(speakerIds.get(which)))
                 .show();
+    }
+
+    // 本地离线模式（phase2 调试模式）：切换发话人并刷新顶部提醒条。
+    // 每对话单独记（LocalMode prefs 按 dialogId 存），重启保留。
+    private void setLocalSpeakerAndRefresh(long speakerId) {
+        org.telegram.messenger.local.LocalMode.getInstance(currentAccount).setSpeaker(dialog_id, speakerId);
+        updateLocalSpeakerBar();
+    }
+
+    private void updateLocalSpeakerBar() {
+        if (localSpeakerBar == null || topPanelLayout == null) {
+            return;
+        }
+        boolean show = false;
+        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+            long speakerId = org.telegram.messenger.local.LocalMode.getInstance(currentAccount).getSpeaker(dialog_id);
+            if (speakerId != getUserConfig().getClientUserId()) {
+                TLRPC.User speaker = getMessagesController().getUser(speakerId);
+                String name = speaker != null ? UserObject.getUserName(speaker) : String.valueOf(speakerId);
+                localSpeakerBar.setText("正在以「" + name + "」的身份发送");
+                show = true;
+            }
+        }
+        topPanelLayout.setViewVisible(localSpeakerBar, show);
     }
 
     /** The chat's menu (collapsed in the action bar with the sidebar) as a menu of its own from the sidebar's button. */
@@ -21264,6 +21339,13 @@ public class ChatActivity extends BaseFragment implements
 
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+        // 本地离线模式（phase2 调试模式）：改头像选图回传（requestCode 9907，
+        // 与本页既有 0/1/2/21 不冲突）。
+        if (getUserConfig().isLocalMode()
+                && org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .handleAvatarActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
         if (resultCode == Activity.RESULT_OK) {
             if (requestCode == 0 || requestCode == 2) {
                 createChatAttachView();
@@ -30793,6 +30875,9 @@ public class ChatActivity extends BaseFragment implements
     @Override
     public void onResume() {
         super.onResume();
+        // 本地离线模式（phase2）：回聊天页时按当前调试开关/发话人刷新提醒条
+        // （调试可能在设置页刚被关掉，此时发话人已被清回自己、条消失）。
+        updateLocalSpeakerBar();
         checkShowBlur(false);
         activityResumeTime = System.currentTimeMillis();
         if (wasPaused && currentUser != null && currentUser.bot && chatMode == MODE_DEFAULT) {
@@ -34439,6 +34524,23 @@ public class ChatActivity extends BaseFragment implements
         }
         boolean preserveDim = false;
         switch (option) {
+            case OPTION_LOCAL_EDIT_TEXT: {
+                // 本地离线模式（phase2 调试模式）：改已发消息文字，落盘持久。
+                final MessageObject object = selectedObject;
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showEditMessageTextDialog(this, dialog_id, object.getId(),
+                                object.messageOwner.message, null);
+                break;
+            }
+            case OPTION_LOCAL_RETIME: {
+                // 本地离线模式（phase2 调试模式）：改已发消息详细时间，
+                // 改完按时间重排归到对应日期分组（mid 轮转，见 LocalMode）。
+                final MessageObject object = selectedObject;
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showRetimeDialog(this, dialog_id, object.getId(),
+                                object.messageOwner.date, null);
+                break;
+            }
             case OPTION_RETRY: {
                 final MessageObject object = selectedObject;
                 final MessageObject.GroupedMessages group = selectedObjectGroup;
@@ -40892,11 +40994,25 @@ public class ChatActivity extends BaseFragment implements
                 didPressInstantButton(cell, 10);
                 return;
             }
+            if (user != null && org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                // 本地离线模式（phase2 调试模式）：点头像切换发话人——点对方/
+                // 群成员头像切成该成员发，点自己头像切回自己发；顶部提醒条
+                // 常驻显示当前以谁发。调试关时走原生看资料。
+                setLocalSpeakerAndRefresh(user.id);
+                return;
+            }
             openProfile(user, ChatObject.isForum(currentChat) || isThreadChat());
         }
 
         @Override
         public boolean didLongPressUserAvatar(ChatMessageCell cell, TLRPC.User user, float touchX, float touchY) {
+            if (user != null && org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+                // 本地离线模式（phase2 调试模式）：长按头像进资料编辑
+                // （手机号/头像/用户名/昵称），保存落盘各处生效。
+                org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                        .showEditUserDialog(ChatActivity.this, user.id, () -> updateLocalSpeakerBar());
+                return true;
+            }
             if (isAvatarPreviewerEnabled()) {
                 final boolean enableMention = currentChat != null && (bottomChannelButtonsLayout == null || bottomChannelButtonsLayout.getVisibility() != View.VISIBLE) && (bottomOverlay == null || bottomOverlay.getVisibility() != View.VISIBLE);
                 final boolean enableSearchMessages = currentChat != null && (threadMessageId == 0 || isTopic) && (!ChatObject.isChannel(currentChat) || currentChat.megagroup);
@@ -47271,6 +47387,18 @@ public class ChatActivity extends BaseFragment implements
             items.add(getString(R.string.WelcomeMessageRevert));
             options.add(OPTION_WELCOME_REVERT);
             icons.add(R.drawable.outline_revert_24);
+        }
+
+        if (org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)
+                && message.getId() > 0 && message.messageOwner.action == null) {
+            // 本地离线模式（phase2 调试模式）：长按已发消息改聊天内容/
+            // 改发送时间（改完按时间重排归组）。调试关时两项都不出现。
+            items.add("修改聊天内容");
+            options.add(OPTION_LOCAL_EDIT_TEXT);
+            icons.add(R.drawable.msg_edit);
+            items.add("修改发送时间");
+            options.add(OPTION_LOCAL_RETIME);
+            icons.add(R.drawable.msg_schedule);
         }
     }
 
