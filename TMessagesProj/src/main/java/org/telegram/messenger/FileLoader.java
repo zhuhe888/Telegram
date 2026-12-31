@@ -11,6 +11,7 @@ package org.telegram.messenger;
 import android.text.TextUtils;
 import android.util.SparseArray;
 
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -402,6 +403,16 @@ public class FileLoader extends BaseController {
 
     public void uploadFile(final String location, final boolean encrypted, final boolean small, final long estimatedSize, final int type, boolean forceSmallFile) {
         if (location == null) {
+            return;
+        }
+        // impl3：本地上传立即失败回调收尾，不建 operation 占表卡 0%
+        // （编辑媒体已在 SendMessagesHelper 本地落盘，不经此链）。
+        if (LocalMode.isLocalMode(currentAccount)) {
+            fileLoaderQueue.postRunnable(() -> {
+                if (delegate != null) {
+                    delegate.fileDidFailedUpload(location, encrypted);
+                }
+            });
             return;
         }
         fileLoaderQueue.postRunnable(() -> {
@@ -837,6 +848,54 @@ public class FileLoader extends BaseController {
         }
         if (fileName.startsWith("0_0")) {
             FileLog.e(new RuntimeException("cant get hash from " + document));
+            return null;
+        }
+        // impl3：本地下载不建 operation 等网络。缓存/原文件命中立即
+        // fileDidLoaded，未命中立即 fileDidFailedLoad，界面得到最终态不永转。
+        if (LocalMode.isLocalMode(currentAccount)) {
+            loadOperationPathsUI.remove(fileName);
+            int localType = MEDIA_DIR_CACHE;
+            File localFile = null;
+            try {
+                if (document != null) {
+                    localType = MessageObject.isVoiceDocument(document) ? MEDIA_DIR_AUDIO
+                            : MessageObject.isVideoDocument(document) ? MEDIA_DIR_VIDEO
+                            : MEDIA_DIR_DOCUMENT;
+                    localFile = getPathToAttach(document);
+                } else if (location != null) {
+                    localType = MEDIA_DIR_IMAGE;
+                    localFile = getPathToAttach(location, locationExt, false);
+                } else if (webDocument != null) {
+                    localType = MessageObject.isVoiceWebDocument(webDocument) ? MEDIA_DIR_AUDIO
+                            : MessageObject.isVideoWebDocument(webDocument) ? MEDIA_DIR_VIDEO
+                            : MessageObject.isImageWebDocument(webDocument) ? MEDIA_DIR_IMAGE
+                            : MEDIA_DIR_DOCUMENT;
+                    localFile = getPathToAttach(webDocument);
+                } else if (secureDocument != null) {
+                    localType = MEDIA_DIR_DOCUMENT;
+                    localFile = getPathToAttach(secureDocument);
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+            if ((localFile == null || !localFile.exists() || localFile.length() == 0)
+                    && parentObject instanceof MessageObject) {
+                String attachPath = ((MessageObject) parentObject).messageOwner != null
+                        ? ((MessageObject) parentObject).messageOwner.attachPath : null;
+                if (!TextUtils.isEmpty(attachPath)) {
+                    File attachFile = new File(attachPath);
+                    if (attachFile.exists() && attachFile.length() > 0) {
+                        localFile = attachFile;
+                    }
+                }
+            }
+            if (delegate != null) {
+                if (localFile != null && localFile.exists() && localFile.length() > 0) {
+                    delegate.fileDidLoaded(fileName, localFile, parentObject, localType);
+                } else {
+                    delegate.fileDidFailedLoad(fileName, 0);
+                }
+            }
             return null;
         }
         if (cacheType != 10 && !TextUtils.isEmpty(fileName) && !fileName.contains("" + Integer.MIN_VALUE)) {
