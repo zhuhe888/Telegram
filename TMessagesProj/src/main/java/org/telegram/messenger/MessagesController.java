@@ -12761,6 +12761,8 @@ public class MessagesController extends BaseController implements NotificationCe
         if (BuildVars.LOGS_ENABLED && loaderLogger == null && mode == 0) {
             loaderLogger = new Timer("MessageLoaderLogger dialogId=" + dialogId + " index=" + loadIndex + " count=" + count);
         }
+        // loaderLogger 上面可能被重新赋值，lambda 捕获须用 final 副本。
+                final Timer finalLoaderLogger = loaderLogger;
         if (getUserConfig().isLocalMode() && mode == ChatActivity.MODE_PINNED) {
             // offline-audit MODE_PINNED: pinned list from local chat_pinned_v2.
             int limit = Math.max(count, 1);
@@ -12776,7 +12778,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 processLoadedMessages(res, res.messages.size(), dialogId, mergeDialogId, count, max_id,
                         offset_date, false, classGuid, first_unread, last_message_id, unread_count,
                         last_date, load_type, true, mode, threadMessageId, loadIndex, false,
-                        mentionsCount, processMessages, isTopic, loaderLogger);
+                        mentionsCount, processMessages, isTopic, finalLoaderLogger);
             });
             return;
         }
@@ -12795,7 +12797,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 processLoadedMessages(res, res.messages.size(), dialogId, mergeDialogId, count, max_id,
                         offset_date, false, classGuid, first_unread, last_message_id, unread_count,
                         last_date, load_type, true, mode, threadMessageId, loadIndex, false,
-                        mentionsCount, processMessages, isTopic, loaderLogger);
+                        mentionsCount, processMessages, isTopic, finalLoaderLogger);
             });
             return;
         }
