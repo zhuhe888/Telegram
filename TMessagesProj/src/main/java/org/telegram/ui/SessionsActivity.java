@@ -672,6 +672,18 @@ public class SessionsActivity extends BaseFragment implements NotificationCenter
     }
 
     public void loadSessions(boolean silent) {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            // impl4 B-28: synthetic current-device session, no skeleton.
+            loading = false;
+            sessions.clear();
+            passwordSessions.clear();
+            currentSession = createLocalSession();
+            updateRows();
+            if (emptyView != null) emptyView.showTextView();
+            if (listAdapter != null) listAdapter.notifyDataSetChanged();
+            if (delegate != null) delegate.sessionsLoaded();
+            return;
+        }
         if (loading) {
             return;
         }
