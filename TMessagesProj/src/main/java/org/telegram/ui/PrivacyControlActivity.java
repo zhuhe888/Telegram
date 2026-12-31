@@ -950,6 +950,11 @@ public class PrivacyControlActivity extends BaseFragment implements Notification
     }
 
     private void applyCurrentPrivacySettings() {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            // impl4 B-29: no server privacy rules locally; close without done-button loading.
+            finished();
+            return;
+        }
         if (rulesType == PRIVACY_RULES_TYPE_MESSAGES) {
 
             final boolean[] done = new boolean[2];
