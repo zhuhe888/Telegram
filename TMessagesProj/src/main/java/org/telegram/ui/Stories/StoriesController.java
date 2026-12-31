@@ -193,8 +193,13 @@ public class StoriesController {
         }
     }
 
-    private void loadStoriesRead() {
-        if (storiesReadLoaded) {
+        private void loadStoriesRead() {
+            if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                // fix-phase2bugs：本地无动态服务器，直接标记已读状态已加载。
+                storiesReadLoaded = true;
+                return;
+            }
+            if (storiesReadLoaded) {
             return;
         }
         TL_stories.TL_stories_getAllReadPeerStories allReadUserStories = new TL_stories.TL_stories_getAllReadPeerStories();
@@ -373,8 +378,17 @@ public class StoriesController {
         }
     }
 
-    private void loadFromServer(boolean hidden) {
-        if ((hidden && loadingFromServerHidden) || (!hidden && loadingFromServer) || loadingFromDatabase) {
+        private void loadFromServer(boolean hidden) {
+            if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                // fix-phase2bugs：本地只读 DB 动态，不发请求、不残留 loading。
+                loadingFromServer = false;
+                loadingFromServerHidden = false;
+                hasMore = false;
+                hasMoreHidden = false;
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.storiesUpdated);
+                return;
+            }
+            if ((hidden && loadingFromServerHidden) || (!hidden && loadingFromServer) || loadingFromDatabase) {
             return;
         }
         if (hidden) {
@@ -3841,11 +3855,23 @@ public class StoriesController {
                 return false;
             }
             if (preloading) {
-                toLoad = i -> load(force, count, ids);
-                return false;
-            }
+                    toLoad = i -> load(force, count, ids);
+                    return false;
+                }
+                if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                    // fix-phase2bugs：本地动态只读缓存。旧版发请求后 loading
+                    // 永真，资料页动态/已归档动态灰色骨架格永久挂起。
+                    loading = false;
+                    error = false;
+                    loadedObjects.addAll(cachedObjects);
+                    cachedObjects.clear();
+                    done = true;
+                    fill(true);
+                    totalCount = messageObjects.size();
+                    return false;
+                }
 
-            final int offset_id;
+                final int offset_id;
             TLObject request;
             if (type == TYPE_ALBUMS && albumId > 0) {
                 TL_stories.TL_stories_getAlbumStories req = new TL_stories.TL_stories_getAlbumStories();
@@ -4986,18 +5012,28 @@ public class StoriesController {
                 MessagesStorage.getInstance(currentAccount).loadStoryAlbumsCache(dialogId, albums -> {
                     AndroidUtilities.runOnUIThread(() -> {
                         collections.clear();
-                        collections.addAll(albums);
-                        loadedCache = true;
-                        loading = false;
-                        load();
+                            collections.addAll(albums);
+                            loadedCache = true;
+                            loading = false;
+                            if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                                loaded = true;
+                            } else {
+                                load();
+                            }
 
                         NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.storyAlbumsCollectionsUpdate, dialogId, StoriesCollections.this);
                     });
                 });
-                return;
-            }
+                    return;
+                }
 
-            TL_stories.TL_getAlbums req = new TL_stories.TL_getAlbums();
+                if (UserConfig.getInstance(currentAccount).isLocalMode()) {
+                    loaded = true;
+                    loading = false;
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.storyAlbumsCollectionsUpdate, dialogId, StoriesCollections.this);
+                    return;
+                }
+                TL_stories.TL_getAlbums req = new TL_stories.TL_getAlbums();
             req.peer = MessagesController.getInstance(currentAccount).getInputPeer(dialogId);
             // req.hash = getHash(collections.isEmpty() ? lastCollections : collections);
             currentRequestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
