@@ -23,7 +23,11 @@ jobs:
           echo "155fa56965aa9c2adce11d4b32339dac  /tmp/combined.diff" | md5sum -c -
           test "$(stat -c%s /tmp/combined.diff)" = "80509"
           apply_one() {
-            path="$1"; file="$(basename "$path")"
+            file="$1"
+            matches="$(git ls-files | grep -E "/${file}$" || true)"
+            echo "matches for ${file}:"; echo "$matches"
+            test "$(echo "$matches" | wc -l)" = "1"
+            path="$matches"
             curl -fsSL "${base}${file}.diff" -o "/tmp/${file}.diff"
             sed -i "s|^--- a/${file}$|--- a/${path}|; s|^+++ b/${file}$|+++ b/${path}|" "/tmp/${file}.diff"
             git apply --check "/tmp/${file}.diff"
@@ -32,16 +36,15 @@ jobs:
             git diff --cached --stat
             git commit -m "phase3: ${file}"
           }
-          B=TMessagesProj/src/main/java/org/telegram
-          apply_one "$B/messenger/local/LocalMode.java"
-          apply_one "$B/ui/ChatActivity.java"
-          apply_one "$B/ui/ChatAvatarContainer.java"
-          apply_one "$B/ui/DialogsActivity.java"
-          apply_one "$B/messenger/MessagesController.java"
-          apply_one "$B/messenger/MessagesStorage.java"
-          apply_one "$B/ui/ProfileActivity.java"
-          apply_one "$B/messenger/SendMessagesHelper.java"
-          apply_one "$B/ui/SettingsActivity.java"
+          apply_one LocalMode.java
+          apply_one ChatActivity.java
+          apply_one ChatAvatarContainer.java
+          apply_one DialogsActivity.java
+          apply_one MessagesController.java
+          apply_one MessagesStorage.java
+          apply_one ProfileActivity.java
+          apply_one SendMessagesHelper.java
+          apply_one SettingsActivity.java
           git fetch origin master
           echo "=== files vs origin/master ==="
           git diff --name-only origin/master...HEAD
