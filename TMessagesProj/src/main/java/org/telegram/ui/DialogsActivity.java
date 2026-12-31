@@ -2878,6 +2878,16 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             observersGroup.add(NotificationCenter.dialogTranslate);
         }
 
+        if (getUserConfig().isLocalMode()) {
+            // fix-profile：重启后 dialogs 异步加载完成前 self 不在
+            // MessagesController.users 内存表，此时点「个人资料」页签
+            // ProfileActivity 拿不到 user 会闪退。列表页最先创建，
+            // 先把 currentUser 补进内存表，消除时序竞态。
+            TLRPC.User self = getUserConfig().getCurrentUser();
+            if (self != null) {
+                getMessagesController().putUser(self, true);
+            }
+        }
         loadDialogs(getAccountInstance());
         getMessagesController().getStoriesController().loadAllStories();
         getMessagesController().loadPinnedDialogs(folderId, 0, null);
@@ -2926,6 +2936,15 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 accountInstance.getMediaDataController().loadStickersByEmojiOrName(emoji, true, true);
             }
             dialogsLoaded[currentAccount] = true;
+        } else if (accountInstance.getUserConfig().isLocalMode()
+                && accountInstance.getMessagesController().getDialogs(0).isEmpty()
+                && !accountInstance.getMessagesController().isLoadingDialogs(0)
+                && !accountInstance.getMessagesController().isDialogsEndReached(0)) {
+            // fix-profile：静态 dialogsLoaded 已置 true 但内存列表为空
+            // （首次 cache 加载异常/空结果转服务器后永无回调等），
+            // 旧代码再也不重载、列表永久空白。本地模式直接重读本地 DB；
+            // endReached 已 true 说明本地确实无对话，不重复查。
+            accountInstance.getMessagesController().loadDialogs(0, 0, 100, true);
         }
     }
 
@@ -10643,6 +10662,15 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             viewPage.listView.setEmptyView(folderId == 0 && communityId == 0 ? viewPage.progressView : null);
         } catch (Exception e) {
             FileLog.e(e);
+        }
+        if (getUserConfig().isLocalMode() && folderId == 0 && communityId == 0 && !onlySelect
+                && getMessagesController().getDialogs(0).isEmpty()
+                && !getMessagesController().isLoadingDialogs(0)
+                && !getMessagesController().isDialogsEndReached(0)) {
+            // fix-profile：闪退/重启后回到列表若内存对话为空且不在加载中，
+            // 主动重读本地 DB，避免永久空白（静态 dialogsLoaded 会挡住
+            // onFragmentCreate 的首次加载路径）。
+            getMessagesController().loadDialogs(0, 0, 100, true);
         }
         checkListLoad(viewPage);
     }
