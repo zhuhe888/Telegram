@@ -8973,8 +8973,10 @@ public class MessagesStorage extends BaseController {
             try {
                 cursor = database.queryFinalized("SELECT * FROM contacts WHERE 1");
                 ArrayList<Long> uids = new ArrayList<>();
-                while (cursor.next()) {
-                    long userId = cursor.intValue(0);
+                    while (cursor.next()) {
+                        // fix-phase2bugs：本地 user id 为 9 万亿级，必须按 long 读；
+                        // intValue 会截断 64 位 id，导致联系人页永远查不到 user。
+                        long userId = cursor.longValue(0);
                     TLRPC.TL_contact contact = new TLRPC.TL_contact();
                     contact.user_id = userId;
                     contact.mutual = cursor.intValue(1) == 1;
@@ -8984,10 +8986,25 @@ public class MessagesStorage extends BaseController {
                 cursor.dispose();
                 cursor = null;
 
-                if (!uids.isEmpty()) {
-                    getUsersInternal(uids, users);
-                }
-            } catch (Exception e) {
+                    if (!uids.isEmpty()) {
+                        getUsersInternal(uids, users);
+                    }
+                    if (getUserConfig().isLocalMode()) {
+                        // fix-phase2bugs：老数据 contacts.mutual 可能为 0（造人时漏置），
+                        // 以 user.mutual_contact 为准自愈，避免互相关注分组丢失。
+                        for (TLRPC.TL_contact contact : contacts) {
+                            for (TLRPC.User user : users) {
+                                if (user.id == contact.user_id) {
+                                    user.contact = true;
+                                    if (user.mutual_contact) {
+                                        contact.mutual = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {
                 contacts.clear();
                 users.clear();
                 checkSQLException(e);
