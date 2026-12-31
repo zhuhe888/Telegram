@@ -87,6 +87,7 @@ import org.telegram.ui.Components.LinkSpanDrawable;
 import org.telegram.ui.Components.Premium.LimitReachedBottomSheet;
 import org.telegram.ui.Components.RLottieDrawable;
 import org.telegram.ui.Components.RLottieImageView;
+import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.RadialProgressView;
 import org.telegram.ui.Components.SizeNotifierFrameLayout;
 import org.telegram.ui.Components.TypefaceSpan;
@@ -171,6 +172,12 @@ public class ChannelCreateActivity extends BaseFragment implements NotificationC
             avatarDrawable = new AvatarDrawable();
             imageUpdater = new ImageUpdater(true, ImageUpdater.FOR_TYPE_CHANNEL, true);
 
+            if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                // impl4 B-10: local mode has no channel peer semantics in UI layer;
+                // never wait for checkUsername/createChannel callbacks.
+                canCreatePublic = true;
+                return;
+            }
             TLRPC.TL_channels_checkUsername req = new TLRPC.TL_channels_checkUsername();
             req.username = "1";
             req.channel = new TLRPC.TL_inputChannelEmpty();
@@ -351,6 +358,10 @@ public class ChannelCreateActivity extends BaseFragment implements NotificationC
                                 v.vibrate(200);
                             }
                             AndroidUtilities.shakeView(nameTextView);
+                            return;
+                        }
+                        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+                            BulletinFactory.of(ChannelCreateActivity.this).createErrorBulletin("本地模式暂不支持创建频道").show();
                             return;
                         }
                         donePressed = true;
@@ -1205,6 +1216,11 @@ public class ChannelCreateActivity extends BaseFragment implements NotificationC
     }
 
     private void loadAdminedChannels() {
+        if (org.telegram.messenger.local.LocalMode.isLocalMode(currentAccount)) {
+            loadingAdminedChannels = false;
+            updatePrivatePublic();
+            return;
+        }
         if (loadingAdminedChannels) {
             return;
         }
