@@ -2919,6 +2919,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                         presentFragment(new ChangeUsernameActivity());
                 } else if (id == logout) {
                     presentFragment(new LogoutActivity());
+                } else if ((id == set_as_main || id == edit_avatar || id == delete_avatar)
+                        && isLocalDebug()) {
+                    // final-fix：调试开头像展开三项汇入本地表单，不发原生请求。
+                    showLocalEditProfile();
                 } else if (id == set_as_main) {
                     int position = avatarsViewPager.getRealPosition();
                     TLRPC.Photo photo = avatarsViewPager.getPhoto(position);
@@ -4041,7 +4045,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                             AndroidUtilities.addToClipboard("@" + UserObject.getPublicUsername(user));
                         });
                         itemOptions.add(R.drawable.msg_edit, getString(R.string.ProfileUsernameEdit), () -> {
-                            if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
+                            if (isLocalDebug()) {
+                                showLocalEditProfile();
+                            } else if (org.telegram.messenger.local.LocalMode.isNormalMode(currentAccount)) {
                                 org.telegram.messenger.local.LocalMode.getInstance(currentAccount).showBannedDialog(ProfileActivity.this);
                             } else {
                                 presentFragment(new ChangeUsernameActivity());
