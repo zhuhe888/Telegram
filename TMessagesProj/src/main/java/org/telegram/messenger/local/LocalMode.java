@@ -46,7 +46,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_stars;
 import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.LayoutHelper;
+import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.SelectAnimatedEmojiDialog;
 
 import java.io.File;
