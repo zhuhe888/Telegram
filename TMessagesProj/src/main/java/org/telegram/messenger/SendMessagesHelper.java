@@ -2257,7 +2257,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messages == null || messages.isEmpty()) {
             return 0;
         }
-        // impl3 B-01：转发本地落盘（正 id/双勾或正常模式 15 秒失败），
+        // impl3 B-01：转发本地落盘（正 id/双勾或正常模式 6.5 秒失败），
         // 不走原生负 id 发送中 + forwardMessages 请求丢弃的卡死链。
         if (UserConfig.getInstance(currentAccount).isLocalMode()) {
             LocalMode.getInstance(currentAccount).forwardLocalMessages(
@@ -9587,6 +9587,13 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             boolean hasExt = false;
             if (mime != null) {
                 extension = myMime.getExtensionFromMimeType(mime);
+                if (extension == null && mime.matches("[A-Za-z0-9]{1,10}")) {
+                    // round2-c：prepareSendingMedia 传进来的其实是裸扩展名
+                    // （"gif"/"webp"/getFileExtension 结果），不是 mime；
+                    // 旧版查不到就落成 .txt 拷贝，gif/webp/heic 等经 uri
+                    // 发送变成文本文件、气泡空白。裸扩展名直接当扩展名用。
+                    extension = mime.toLowerCase(java.util.Locale.US);
+                }
             }
             if (extension == null) {
                 extension = "txt";
@@ -9732,6 +9739,40 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 switch (extL) {
                     case "webp":
                         document.mime_type = "image/webp";
+                        break;
+                    // round2-c：MimeTypeMap 对 tgs/heic/avif/bmp/svg 等常
+                    // 返回 null，旧版落成 octet-stream 按普通文件渲染；
+                    // 明确映射，本地发送归一化同口径兜底。
+                    case "tgs":
+                        document.mime_type = "application/x-tgsticker";
+                        break;
+                    case "gif":
+                        document.mime_type = "image/gif";
+                        break;
+                    case "png":
+                        document.mime_type = "image/png";
+                        break;
+                    case "jpg":
+                    case "jpeg":
+                        document.mime_type = "image/jpeg";
+                        break;
+                    case "heic":
+                        document.mime_type = "image/heic";
+                        break;
+                    case "heif":
+                        document.mime_type = "image/heif";
+                        break;
+                    case "avif":
+                        document.mime_type = "image/avif";
+                        break;
+                    case "bmp":
+                        document.mime_type = "image/bmp";
+                        break;
+                    case "svg":
+                        document.mime_type = "image/svg+xml";
+                        break;
+                    case "webm":
+                        document.mime_type = "video/webm";
                         break;
                     case "opus":
                         document.mime_type = "audio/opus";
@@ -11106,7 +11147,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         }
 
                         boolean isWebP = false;
-                        if (tempPath != null && info.ttl <= 0 && (tempPath.endsWith(".gif") || (isWebP = tempPath.endsWith(".webp")))) {
+                        if (tempPath != null && info.ttl <= 0 && (tempPath.toLowerCase(java.util.Locale.US).endsWith(".gif") || (isWebP = tempPath.toLowerCase(java.util.Locale.US).endsWith(".webp")))) {
                             if (media.size() <= 1 && (!isWebP || shouldSendWebPAsSticker(tempPath, null)) && TextUtils.isEmpty(info.caption)) {
                                 continue;
                             } else {
@@ -11182,6 +11223,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             ArrayList<Uri> sendAsDocumentsUri = null;
             ArrayList<String> sendAsDocumentsCaptions = null;
             ArrayList<ArrayList<TLRPC.MessageEntity>> sendAsDocumentsEntities = null;
+            // round2-c：extension 改逐条记录。旧版单个变量被最后一项覆盖，
+            // 混合格式批量发送（gif+webp+heic）时前面几条全用错扩展名。
+            ArrayList<String> sendAsDocumentsExtensions = null;
 
             String extension = null;
             int mediaCount = 0;
@@ -11675,6 +11719,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             sendAsDocumentsUri.add(info.uri);
                             sendAsDocumentsCaptions.add(info.caption);
                             sendAsDocumentsEntities.add(info.entities);
+                            if (sendAsDocumentsExtensions == null) {
+                                sendAsDocumentsExtensions = new ArrayList<>();
+                            }
+                            sendAsDocumentsExtensions.add(info.path != null
+                                    ? FileLoader.getFileExtension(new File(info.path)) : null);
                             //prepareSendingDocumentInternal(accountInstance, info.path, info.path, null, null, dialogId, replyToMsg, replyToTopMsg, info.caption, info.entities, editingMessageObject, null, false, forceDocument, notify, scheduleDate, null);
                         }
                     } else {
@@ -11729,12 +11778,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         if (forceDocument || ImageLoader.shouldSendImageAsDocument(info.path, info.uri)) {
                             isDocument = true;
                             extension = tempPath != null ? FileLoader.getFileExtension(new File(tempPath)) : "";
-                        } else if (!info.forceImage && tempPath != null && (tempPath.endsWith(".gif") || tempPath.endsWith(".webp")) && info.ttl <= 0) {
-                            if (tempPath.endsWith(".gif")) {
-                                extension = "gif";
-                            } else {
-                                extension = "webp";
-                            }
+                        } else if (!info.forceImage && tempPath != null && info.ttl <= 0
+                                && (tempPath.toLowerCase(java.util.Locale.US).endsWith(".gif")
+                                || tempPath.toLowerCase(java.util.Locale.US).endsWith(".webp")
+                                || tempPath.toLowerCase(java.util.Locale.US).endsWith(".tgs"))) {
+                            // round2-c：扩展名大小写不敏感（.GIF/.WEBP 旧版落
+                            // photo 路径只发首帧静态图），.tgs 按贴纸 document 发。
+                            extension = FileLoader.getFileExtension(new File(tempPath))
+                                    .toLowerCase(java.util.Locale.US);
                             isDocument = true;
                         } else if (!info.forceImage && tempPath == null && info.uri != null) {
                             if (MediaController.isGif(info.uri)) {
@@ -11763,6 +11814,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             sendAsDocumentsUri.add(info.uri);
                             sendAsDocumentsCaptions.add(info.caption);
                             sendAsDocumentsEntities.add(info.entities);
+                            if (sendAsDocumentsExtensions == null) {
+                                sendAsDocumentsExtensions = new ArrayList<>();
+                            }
+                            sendAsDocumentsExtensions.add(extension);
                         } else {
                             if (tempPath != null) {
                                 File temp = new File(tempPath);
@@ -11887,6 +11942,13 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 sendAsDocumentsUri.add(info.uri);
                                 sendAsDocumentsCaptions.add(info.caption);
                                 sendAsDocumentsEntities.add(info.entities);
+                                if (sendAsDocumentsExtensions == null) {
+                                    sendAsDocumentsExtensions = new ArrayList<>();
+                                }
+                                // photo 解码失败兜底 document（heic/avif/bmp/
+                                // 超大图等）：扩展名按原文件逐条记录。
+                                sendAsDocumentsExtensions.add(tempPath != null
+                                        ? FileLoader.getFileExtension(new File(tempPath)) : null);
                             }
                         }
                     }
@@ -11907,7 +11969,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         mediaCount = 0;
                     }
                     mediaCount++;
-                    int error = prepareSendingDocumentInternal(accountInstance, sendAsDocuments.get(a), sendAsDocumentsOriginal.get(a), sendAsDocumentsUri.get(a), extension, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, sendAsDocumentsEntities.get(a), editingMessageObject, groupId2, mediaCount == 10 || a == documentsCount - 1, sendAsDocumentsCaptions.get(a), notify, scheduleDate, 0, null, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams, null, -1);
+                    String documentExtension = sendAsDocumentsExtensions != null
+                            && a < sendAsDocumentsExtensions.size()
+                            ? sendAsDocumentsExtensions.get(a) : extension;
+                    int error = prepareSendingDocumentInternal(accountInstance, sendAsDocuments.get(a), sendAsDocumentsOriginal.get(a), sendAsDocumentsUri.get(a), documentExtension, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, sendAsDocumentsEntities.get(a), editingMessageObject, groupId2, mediaCount == 10 || a == documentsCount - 1, sendAsDocumentsCaptions.get(a), notify, scheduleDate, 0, null, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams, null, -1);
                     handleError(error, accountInstance);
                 }
             }

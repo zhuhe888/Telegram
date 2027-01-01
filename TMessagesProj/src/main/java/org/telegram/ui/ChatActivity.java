@@ -5185,7 +5185,8 @@ public class ChatActivity extends BaseFragment implements
                             chatMode != 0 && chatMode != MODE_QUICK_REPLIES && chatMode != MODE_SUGGESTIONS && (chatMode != MODE_SAVED || threadMessageId != getUserConfig().getClientUserId()) ||
                             threadMessageObjects != null && threadMessageObjects.contains(message) ||
                             getMessageType(message) == 1 && (message.getDialogId() == mergeDialogId || message.needDrawBluredPreview()) ||
-                            currentEncryptedChat == null && message.getId() < 0 ||
+                            currentEncryptedChat == null && (message.getId() < 0
+                                || getUserConfig().isLocalMode() && (message.isSending() || message.isSendError())) ||
                             currentChat != null && ChatObject.isForum(currentChat) && !allowReplyOnOpenTopic ||
                             hasTextSelection() ||
                             message.isEphemeral() && message.isOut()
@@ -19965,16 +19966,20 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat == null) {
             if (messageObject.isEditing()) {
                 return -1;
-            } else if (messageObject.getId() <= 0 && messageObject.isOut()) {
-                if (messageObject.isSendError()) {
-                    if (!messageObject.isMediaEmpty()) {
-                        return 0;
-                    } else {
-                        return 20;
-                    }
+            } else if (messageObject.isOut() && messageObject.isSendError()
+                    && (messageObject.getId() <= 0 || getUserConfig().isLocalMode())) {
+                // round2-d：本地正 id 失败条同样走官方失败菜单
+                // （type 0 媒体/20 文本：重发+删除），否则长按无重发入口。
+                if (!messageObject.isMediaEmpty()) {
+                    return 0;
                 } else {
-                    return -1;
+                    return 20;
                 }
+            } else if (messageObject.isOut() && (messageObject.getId() <= 0
+                    || getUserConfig().isLocalMode() && messageObject.isSending())) {
+                // 本地发送中（正 id）走官方发送中菜单（取消发送），
+                // 与负 id 发送中一致；本地已发送正 id 不进此分支。
+                return -1;
             } else {
                 if (messageObject.isAnimatedEmoji()) {
                     return 2;

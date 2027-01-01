@@ -38,6 +38,7 @@ import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.local.LocalMode;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.SvgHelper;
 import org.telegram.messenger.UserConfig;
@@ -133,6 +134,11 @@ public class AnimatedEmojiDrawable extends Drawable {
         AnimatedEmojiDrawable drawable = cache.get(document.id);
         if (drawable == null) {
             cache.put(document.id, drawable = new AnimatedEmojiDrawable(cacheType, account, document));
+        } else if (drawable.document == null) {
+            // round2-c：先按 id 建的 drawable 还在等 fetcher 回调时，后到
+            // 的 document 版 make 命中同一缓存却不喂 document，图标一直
+            // 空白；命中缓存时补喂。
+            drawable.setupDocument(document);
         }
         return drawable;
     }
@@ -208,6 +214,26 @@ public class AnimatedEmojiDrawable extends Drawable {
                         }
                         return;
                     }
+                }
+            }
+            // round2-c：本地离线模式图标直达注册表。本地 document 不在
+            // animated_emoji 库里，loadFromServer 的请求又被本地总闸静默
+            // 丢弃无回调，旧链路下列表/顶栏/资料页的状态图标永远空白。
+            // 注册表命中即回 document（回调切主线程，initDocument 要建
+            // ImageReceiver）；未命中（包已删等）落回原链路等待。
+            if (id >= LocalMode.LOCAL_ID_BASE && LocalMode.isLocalMode(currentAccount)) {
+                TLRPC.Document localDocument =
+                        LocalMode.getInstance(currentAccount).getLocalIconDocumentById(id);
+                if (localDocument != null) {
+                    putDocument(localDocument);
+                    if (onDone != null) {
+                        if (Thread.currentThread() == Looper.getMainLooper().getThread()) {
+                            onDone.run(localDocument);
+                        } else {
+                            AndroidUtilities.runOnUIThread(() -> onDone.run(localDocument));
+                        }
+                    }
+                    return;
                 }
             }
             if (!checkThread()) {
@@ -314,6 +340,19 @@ public class AnimatedEmojiDrawable extends Drawable {
         }
 
         private void loadFromServer(ArrayList<Long> loadFromServerIds) {
+            // round2-c：本地 id 永不发网络请求（本地总闸静默丢弃、无回调，
+            // 等待队列只进不出）；注册表直达见 fetchDocument，未命中的
+            // 本地图标保持等待，补播后 processDocuments 会回调。
+            if (LocalMode.isLocalMode(currentAccount)) {
+                for (int i = loadFromServerIds.size() - 1; i >= 0; i--) {
+                    if (loadFromServerIds.get(i) >= LocalMode.LOCAL_ID_BASE) {
+                        loadFromServerIds.remove(i);
+                    }
+                }
+                if (loadFromServerIds.isEmpty()) {
+                    return;
+                }
+            }
             final TLRPC.TL_messages_getCustomEmojiDocuments req = new TLRPC.TL_messages_getCustomEmojiDocuments();
             req.document_id = loadFromServerIds;
             ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> NotificationCenter.getInstance(currentAccount).doOnIdle(() -> AndroidUtilities.runOnUIThread(() -> {
@@ -605,6 +644,14 @@ public class AnimatedEmojiDrawable extends Drawable {
             imageReceiver.setUniqKeyPrefix(cacheType + "_");
         }
         imageReceiver.setVideoThumbIsSame(true);
+        // round2-c：本地图标 document 没有 thumbs。静态预览分支靠 thumb
+        // 渲染（webm/png/webp 取 thumb location、tgs 靠
+        // isAnimatedStickerDocument 的 thumbs 非空门），本地图标走静态
+        // 分支必然空白；非会员时 liteModeKeyboard=false 又恰好落进静态
+        // 分支。本地 document 一律走动画分支直接加载源文件（文件已由
+        // LocalMode 双目录预置），显式 STATIC cacheType 除外。
+        boolean localDocument = document.id >= LocalMode.LOCAL_ID_BASE
+                && LocalMode.isLocalMode(currentAccount);
         boolean onlyStaticPreview = SharedConfig.getDevicePerformanceClass() == SharedConfig.PERFORMANCE_CLASS_LOW && cacheType == CACHE_TYPE_ALERT_PREVIEW_TAB_STRIP || (cacheType == CACHE_TYPE_KEYBOARD || cacheType == CACHE_TYPE_TOGGLEABLE_EDIT) && !liteModeKeyboard || cacheType == CACHE_TYPE_ALERT_PREVIEW && !liteModeReactions;
         if (cacheType == CACHE_TYPE_ALERT_PREVIEW_STATIC || cacheType == CACHE_TYPE_ALERT_PREVIEW_STATIC_WITH_THUMB) {
             onlyStaticPreview = true;
@@ -653,7 +700,9 @@ public class AnimatedEmojiDrawable extends Drawable {
                 svgThumb.overrideWidthAndHeight(512, 512);
             }
             thumbDrawable = svgThumb;
-            mediaLocation = null;
+            // round2-c：本地 png/webp/gif/jpg 图标无 thumb，mediaLocation
+            // 给 document 本身直接加载源文件；原生静态表情仍走 thumb。
+            mediaLocation = localDocument ? ImageLocation.getForDocument(document) : null;
             mediaFilter = filter;
         }
         if (cacheType == CACHE_TYPE_STANDARD_EMOJI || cacheType == CACHE_TYPE_ALERT_STANDARD_EMOJI) {
@@ -668,12 +717,19 @@ public class AnimatedEmojiDrawable extends Drawable {
         } else if (cacheType == STANDARD_LOTTIE_FRAME) {
             imageReceiver.setImage(null, null, mediaLocation, mediaFilter, null, null, thumbDrawable, document.size, null, document, 1);
         } else {
-            if (onlyStaticPreview || (!liteModeKeyboard && cacheType != CACHE_TYPE_AVATAR_CONSTRUCTOR_PREVIEW)) {
+            if (!localDocument && (onlyStaticPreview || (!liteModeKeyboard && cacheType != CACHE_TYPE_AVATAR_CONSTRUCTOR_PREVIEW))
+                    || localDocument && (cacheType == CACHE_TYPE_ALERT_PREVIEW_STATIC
+                    || cacheType == CACHE_TYPE_ALERT_PREVIEW_STATIC_WITH_THUMB)) {
                 ImageLocation thumbLocation = null;
                 if (cacheType == CACHE_TYPE_ALERT_PREVIEW_STATIC_WITH_THUMB) {
                     thumbLocation = ImageLocation.getForDocument(thumb, document);
                 }
-                if ("video/webm".equals(document.mime_type)) {
+                if (localDocument) {
+                    // 本地图标无 thumb：静态预览也直接取源文件首帧/原图。
+                    imageReceiver.setImage(mediaLocation,
+                            mediaFilter + ("application/x-tgsticker".equals(document.mime_type) ? "_firstframe" : ""),
+                            thumbLocation, null, thumbDrawable, document.size, null, document, 1);
+                } else if ("video/webm".equals(document.mime_type)) {
                     imageReceiver.setImage(null, null, ImageLocation.getForDocument(thumb, document), sizedp + "_" + sizedp, thumbLocation, null, thumbDrawable, document.size, null, document, 1);
                 } else if (MessageObject.isAnimatedStickerDocument(document, true)) {
                     imageReceiver.setImage(mediaLocation, mediaFilter + "_firstframe", thumbLocation, null, thumbDrawable, document.size, null, document, 1);

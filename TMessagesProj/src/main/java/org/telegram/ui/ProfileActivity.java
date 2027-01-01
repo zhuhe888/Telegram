@@ -4633,9 +4633,24 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             } else if (position == devicesRow) {
                 presentFragment(new SessionsActivity(0));
             } else if (position == questionRow) {
-                showDialog(AlertsCreator.createSupportAlert(ProfileActivity.this, resourcesProvider));
+                // round2-a：资料页帮助区「向我们提问」与设置页 id=17
+                // 同名同串（R.string.AskAQuestion），旧版只有设置页
+                // 计数，这里点多少次都弹支持框、调试行藏不掉。本地
+                // 模式改走 LocalMode 共用计数连点 3 次切换调试行
+                // 显隐（Toast 明示），不再弹原生支持框。
+                if (getUserConfig().isLocalMode()) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .onDebugHelpRowTap();
+                } else {
+                    showDialog(AlertsCreator.createSupportAlert(ProfileActivity.this, resourcesProvider));
+                }
             } else if (position == faqRow) {
-                Browser.openUrl(getParentActivity(), LocaleController.getString(R.string.TelegramFaqUrl));
+                if (getUserConfig().isLocalMode()) {
+                    org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                            .onDebugHelpRowTap();
+                } else {
+                    Browser.openUrl(getParentActivity(), LocaleController.getString(R.string.TelegramFaqUrl));
+                }
             } else if (position == policyRow) {
                 Browser.openUrl(getParentActivity(), LocaleController.getString(R.string.PrivacyPolicyUrl));
             } else if (position == sendLogsRow) {

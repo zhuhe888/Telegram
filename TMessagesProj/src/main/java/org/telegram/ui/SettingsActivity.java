@@ -160,9 +160,8 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
 
     private SizeNotifierFrameLayout contentView;
     private UniversalRecyclerView listView;
-    // 本地离线模式（phase2）：帮助区连点计数，3 次切换「调试模式」行显隐。
-    private int localDebugHelpTapCount;
-    private long localDebugHelpTapTime;
+    // round2-a：帮助区连点计数已收口 LocalMode.onDebugHelpRowTap
+    // （设置页/资料页两处「向我们提问」共用，fragment 重建不清零）。
 
     private ActionBarMenuItem searchItem, otherItem;
     private String query;
@@ -382,6 +381,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 org.telegram.messenger.local.LocalMode localMode =
                         org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
                 localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                    setInfo();
                     if (listView != null && listView.adapter != null) {
                         listView.adapter.update(true);
                     }
@@ -537,7 +537,11 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
     }
 
     public void setInfo() {
-        setInfo(getUserConfig().getCurrentUser());
+        // round2-a：与资料页同源优先读内存表 self（LocalMode 已保证
+        // 内存表/currentUser/库/prefs 四处同一对象，此处再兜一层，
+        // 防任一路径单独替换内存表对象时设置页仍显旧快照）。
+        TLRPC.User user = getMessagesController().getUser(getUserConfig().getClientUserId());
+        setInfo(user != null ? user : getUserConfig().getCurrentUser());
     }
 
     public void setInfo(TLRPC.User user) {
@@ -881,8 +885,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
             items.add(SettingCell.Factory.of(19, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_policy, getString(R.string.PrivacyPolicy)));
         }
         if (UserConfig.getInstance(currentAccount).isLocalMode()) {
-            // 本地离线模式（phase2）：「调试模式」开关行默认隐藏，帮助区
-            // 行（提问题/常见问题）连点 3 次切换显隐，状态持久化。
+            // 本地离线模式：「调试模式」开关行默认隐藏，帮助区
+            // 「向我们提问」连点 3 次切换显隐，状态持久化（round2-a：
+            // 资料页同名行共用计数，见 LocalMode.onDebugHelpRowTap）。
             org.telegram.messenger.local.LocalMode localMode =
                     org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
             if (localMode.isDebugRowVisible()) {
@@ -969,26 +974,19 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
             return;
         }
         if (UserConfig.getInstance(currentAccount).isLocalMode()) {
-            // 本地离线模式（phase2）：帮助区行连点 3 次切换「调试模式」行
-            // 显隐。原生设置页没有单独一行叫「帮助与反馈」，帮助区首行
-            // 「提问题」(17) 与「Telegram 常见问题」(18) 任一连点 3 次
-            // （2.5 秒内）即切换；前两次点击不触发原动作，避免连点时
-            // 弹窗/跳浏览器打断计数。显隐与开关状态均持久化。
+            // 本地离线模式：帮助区「向我们提问」(17，R.string.
+            // AskAQuestion) 与「Telegram 常见问题」(18，本地模式下
+            // 不展示) 任一连点 3 次切换「调试模式」行显隐；点击不
+            // 触发原动作（支持弹窗/跳浏览器），避免打断计数。
+            // round2-a：计数收口 LocalMode 与资料页 questionRow 共用；
+            // 切换后 update(false) 全量刷新，不走 DiffUtil 动画差分，
+            // 免得行移除被差分吞掉看起来没藏。
             org.telegram.messenger.local.LocalMode localMode =
                     org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
             if (item.id == 17 || item.id == 18) {
-                long now = System.currentTimeMillis();
-                if (now - localDebugHelpTapTime > 2500) {
-                    localDebugHelpTapCount = 0;
-                }
-                localDebugHelpTapTime = now;
-                localDebugHelpTapCount++;
-                if (localDebugHelpTapCount >= 3) {
-                    localDebugHelpTapCount = 0;
-                    localMode.setDebugRowVisible(!localMode.isDebugRowVisible());
-                    if (listView != null && listView.adapter != null) {
-                        listView.adapter.update(true);
-                    }
+                if (localMode.onDebugHelpRowTap()
+                        && listView != null && listView.adapter != null) {
+                    listView.adapter.update(false);
                 }
                 return;
             }
@@ -1016,6 +1014,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 if (item.id == 9902) {
                     if (localMode.isDebugEnabled()) {
                         localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                            setInfo();
                             if (listView != null && listView.adapter != null) {
                                 listView.adapter.update(true);
                             }
@@ -1027,6 +1026,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                     // fix-phase2bugs：账户行调试开改道本地表单；正常模式
                     // 不拦截，交给三期封禁弹窗。
                     localMode.showEditUserDialog(this, localMode.selfId(), () -> {
+                    setInfo();
                     if (listView != null && listView.adapter != null) {
                         listView.adapter.update(true);
                     }

@@ -10525,7 +10525,11 @@ public class MessageObject {
     }
 
     public boolean isSending() {
-        return messageOwner.send_state == MESSAGE_SEND_STATE_SENDING && messageOwner.id < 0;
+        // round2-d：本地离线模式消息恒正 id（LocalMode 分配），原生负 id
+        // 判据会让正常模式发送中（send_state=1）显成已发送勾而非时钟。
+        // 本地模式下只认 send_state，与官方发送中语义一致。
+        return messageOwner.send_state == MESSAGE_SEND_STATE_SENDING
+                && (messageOwner.id < 0 || UserConfig.getInstance(currentAccount).isLocalMode());
     }
 
     public boolean isEditing() {
@@ -10542,11 +10546,25 @@ public class MessageObject {
     }
 
     public boolean isSendError() {
-        return messageOwner.send_state == MESSAGE_SEND_STATE_SEND_ERROR && messageOwner.id < 0 || scheduled && messageOwner.id > 0 && messageOwner.date < ConnectionsManager.getInstance(currentAccount).getCurrentTime() - (messageOwner.video_processing_pending ? 5 * 60 : 60);
+        // round2-d：同 isSending，本地正 id 失败条（send_state=2）须显
+        // 红色感叹号并可重发，不能被正 id 判据吞成已发送。
+        return messageOwner.send_state == MESSAGE_SEND_STATE_SEND_ERROR
+                && (messageOwner.id < 0 || UserConfig.getInstance(currentAccount).isLocalMode())
+                || scheduled && messageOwner.id > 0 && messageOwner.date < ConnectionsManager.getInstance(currentAccount).getCurrentTime() - (messageOwner.video_processing_pending ? 5 * 60 : 60);
     }
 
     public boolean isSent() {
-        return messageOwner.send_state == MESSAGE_SEND_STATE_SENT || messageOwner.id > 0;
+        if (messageOwner.send_state == MESSAGE_SEND_STATE_SENT) {
+            return true;
+        }
+        if (messageOwner.id <= 0) {
+            return false;
+        }
+        // round2-d：本地正 id 的发送中/失败条不是已发送，气泡与列表
+        // 不许提前变勾；编辑中（3）保持原生正 id 已发送语义不变。
+        return !(UserConfig.getInstance(currentAccount).isLocalMode()
+                && (messageOwner.send_state == MESSAGE_SEND_STATE_SENDING
+                || messageOwner.send_state == MESSAGE_SEND_STATE_SEND_ERROR));
     }
 
     public int getSecretTimeLeft() {
