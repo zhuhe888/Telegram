@@ -1,5 +1,8 @@
 name: apply-round2
-on: workflow_dispatch
+on:
+  push:
+    branches: [round2]
+    paths: [.github/workflows/apply-round2.yml]
 permissions:
   contents: write
 jobs:
