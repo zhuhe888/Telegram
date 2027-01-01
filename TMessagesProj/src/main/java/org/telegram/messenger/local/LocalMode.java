@@ -9,12 +9,16 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.text.InputType;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Toast;
 import android.view.Gravity;
@@ -34,6 +38,7 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.R;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
@@ -134,20 +139,18 @@ public class LocalMode {
         if (userConfig.isClientActivated()) {
             // 已种过（重启读回）或用户已在该位真登录：直接返回。
             // 区分靠 local_mode 标记：已激活但无标记 = 真账号，绝不动。
-            // phase2：老数据 self 的 access_hash 为 0 时头像渲染会被
-            // ImageLocation.getForUser 判空（access_hash==0 直接 return null），
-            // 本地账号补一个非零值（=自身 id），请求层有总闸不外发，无副作用。
+            // round2-a：本地 self 有两份拷贝——UserConfig.currentUser
+            // （prefs "user" 串反序列化，设置页读它）与库里 users 行
+            // （资料页经 MessagesController 内存表读它）。旧版改资料只
+            // 写库 + saveConfig(false)，而 saveConfig(false) 不写 "user"
+            // 串（UserConfig.saveConfig 仅 withFile=true 时写），prefs
+            // 永远停在种号快照；重启 postInit 把旧快照放进内存表、
+            // 库里新行 fromCache 被丢弃，改好的资料整份回退（"有时
+            // 重置"），且旧 access_hash==0 自愈还会每启把旧快照
+            // putUsersAndChats 覆盖回库。启动时以库行为准对账合并，
+            // 两处收敛到同一对象并回写 prefs+库，见 reconcileSelfUser。
             if (userConfig.isLocalMode()) {
-                TLRPC.User self = userConfig.getCurrentUser();
-                if (self != null && self.access_hash == 0) {
-                    self.access_hash = self.id;
-                    fixUserFlags(self);
-                    userConfig.saveConfig(false);
-                    MessagesController.getInstance(account).putUser(self, false);
-                    ArrayList<TLRPC.User> users = new ArrayList<>();
-                    users.add(self);
-                    MessagesStorage.getInstance(account).putUsersAndChats(users, new ArrayList<>(), true, false);
-                }
+                getInstance(account).reconcileSelfUser();
             }
             if (userConfig.isLocalMode()) {
                 getInstance(account).ensureIconSeededAsync();
@@ -186,6 +189,111 @@ public class LocalMode {
         // 让冷启动主界面有内容可看；老用户升级不重复铺、不动已有数据。
         getInstance(account).seedExamples();
         getInstance(account).ensureIconSeededAsync();
+    }
+
+    // ------------------------------------------------------------------
+    // round2-a：self 单一真身收口。改资料的每次落盘都经 syncSelfUser：
+    // 同一对象同时进 MessagesController 内存表（资料页读）、
+    // UserConfig.currentUser（设置页读）并 saveConfig(true) 写回
+    // prefs "user" 串（saveConfig(false) 不写该串，是旧版重启回退
+    // 的根因）。库行由调用方 putUsersAndChats 写同一对象。
+    // ------------------------------------------------------------------
+    public void syncSelfUser(TLRPC.User user) {
+        if (user == null || user.id != selfId()) {
+            return;
+        }
+        user.self = true;
+        user.min = false;
+        user.deleted = false;
+        if (user.access_hash == 0) {
+            user.access_hash = user.id;
+        }
+        fixUserFlags(user);
+        UserConfig userConfig = UserConfig.getInstance(currentAccount);
+        userConfig.setCurrentUser(user);
+        // withFile=true 才把 currentUser 序列化进 prefs "user"。
+        userConfig.saveConfig(true);
+        // force=true：同对象原地改名时 putUser 旧版早退，用户名索引
+        // 不刷新；强制走一遍重建索引（旧用户名键残留指向同一对象，
+        // 无害）。异对象时内部还会再 setCurrentUser+saveConfig(true)。
+        MessagesController.getInstance(currentAccount).putUser(user, false, true);
+    }
+
+    // round2-a：启动对账。改资料历来必写库、只偶尔写 prefs，故库行
+    // 恒不旧于 prefs 快照，以库行为准；仅补库行缺失且本地表单无法
+    // 清空的字段（first_name/photo/access_hash/status），username/
+    // phone/last_name/emoji_status 可被表单清空，绝不从旧快照复活。
+    // 对账后内存表、currentUser、prefs、库行四处同一份，重启不丢。
+    // ensureSeeded 在 LaunchActivity.onCreate（UI 线程、对话加载前）
+    // 调用，getUserSync 单行查询短暂等 storageQueue 可接受；全程
+    // try/catch，对账失败保持现状绝不挡进主界面。
+    private void reconcileSelfUser() {
+        try {
+            UserConfig userConfig = UserConfig.getInstance(currentAccount);
+            TLRPC.User configSelf = userConfig.getCurrentUser();
+            if (configSelf == null) {
+                return;
+            }
+            TLRPC.User dbSelf = MessagesStorage.getInstance(currentAccount)
+                    .getUserSync(configSelf.id);
+            TLRPC.User winner = dbSelf != null ? dbSelf : configSelf;
+            if (winner != configSelf) {
+                if ((winner.first_name == null || winner.first_name.trim().length() == 0)
+                        && configSelf.first_name != null
+                        && configSelf.first_name.trim().length() > 0) {
+                    winner.first_name = configSelf.first_name;
+                }
+                boolean winnerPhotoEmpty = winner.photo == null
+                        || winner.photo instanceof TLRPC.TL_userProfilePhotoEmpty;
+                boolean configPhotoReal = configSelf.photo != null
+                        && !(configSelf.photo instanceof TLRPC.TL_userProfilePhotoEmpty);
+                if (winnerPhotoEmpty && configPhotoReal) {
+                    winner.photo = configSelf.photo;
+                }
+            }
+            if (winner.first_name == null) {
+                winner.first_name = "";
+            }
+            if (winner.last_name == null) {
+                winner.last_name = "";
+            }
+            if ((winner.first_name.trim().length() == 0)
+                    && winner.last_name.trim().length() > 0) {
+                winner.first_name = winner.last_name.trim();
+                winner.last_name = "";
+            }
+            if (winner.photo == null) {
+                winner.photo = new TLRPC.TL_userProfilePhotoEmpty();
+            }
+            // round2 合并裁决（A×B）：A 原版每启无条件刷 self 为在线
+            // （种号口径），但 round2-b 起 self 在线状态可由用户改
+            // （最近曾上线/离线分钟数，落库+prefs），无条件刷会把
+            // 用户设的状态每次冷启动冲回在线。故仅 status 缺失
+            // （老数据无 FLAG_6）时补在线，已设值原样保留。
+            if (winner.status == null) {
+                TLRPC.TL_userStatusOnline status = new TLRPC.TL_userStatusOnline();
+                status.expires = Integer.MAX_VALUE;
+                winner.status = status;
+            }
+            if (winner.username != null
+                    && (winner.usernames == null || winner.usernames.isEmpty())) {
+                if (winner.usernames == null) {
+                    winner.usernames = new ArrayList<>();
+                }
+                TLRPC.TL_username entry = new TLRPC.TL_username();
+                entry.username = winner.username;
+                entry.active = true;
+                entry.editable = true;
+                winner.usernames.add(entry);
+            }
+            syncSelfUser(winner);
+            ArrayList<TLRPC.User> users = new ArrayList<>();
+            users.add(winner);
+            MessagesStorage.getInstance(currentAccount)
+                    .putUsersAndChats(users, new ArrayList<>(), true, false);
+        } catch (Exception ignored) {
+            // 对账失败保持现状，下次启动再试。
+        }
     }
 
     // phase1 种子示例：3 个联系人（小红带会员星标）、2 个有消息的私聊、
@@ -651,7 +759,7 @@ public class LocalMode {
     }
 
     // phase3：bannedFail=true 为正常模式封禁模拟发送：先发送中上屏，
-    // 15 秒后置失败落盘（send_state=2），不推 outbox 双勾。
+    // 6.5 秒后置失败落盘（send_state=2），不推 outbox 双勾。
     private void putMessageWithAllocatedId(final long dialogId, final TLRPC.Message message, final boolean bannedFail) {
         allocateMessageId(dialogId, mid -> {
             message.id = mid;
@@ -698,7 +806,11 @@ public class LocalMode {
         MessagesStorage.getInstance(currentAccount).updateDialogsWithReadMessages(null, outbox, null, null, true);
     }
 
-    // impl3：正常模式封禁模拟，发送中 15 秒后置失败落盘。发送/转发/重发共用。
+    // round2-d：正常模式发送失败时序定版 6.5 秒（老大口径 6-7 秒取中）。
+    // 发送/转发/重发共用此一处，改时序只改这里。
+    private static final long BANNED_FAIL_DELAY_MS = 6500;
+
+    // impl3：正常模式封禁模拟，发送中 6.5 秒后置失败落盘。发送/转发/重发共用。
     private void scheduleBannedFail(final TLRPC.Message message) {
         final int failedMid = message.id;
         AndroidUtilities.runOnUIThread(() -> {
@@ -712,7 +824,7 @@ public class LocalMode {
                     NotificationCenter.messageSendError, failedMid);
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.dialogsNeedReload);
-        }, 15000);
+        }, BANNED_FAIL_DELAY_MS);
     }
 
     private TLRPC.Peer peerForDialog(long dialogId) {
@@ -840,6 +952,254 @@ public class LocalMode {
         message.flags |= 0x8; // FLAG_3 has reply
     }
 
+    // ==================================================================
+    // round2-c：媒体格式发送补齐。旧版 document 分支只补 id 就落盘，
+    // 文件仍躺在原路径（相册原图/content 拷贝/临时文件），没进
+    // FileLoader 的 document/video/cache 目录；mime 靠 prepare 链猜，
+    // tgs/heic/avif/bmp/svg 等常落成 application/octet-stream，气泡按
+    // 普通文件渲染甚至空白；filename 属性缺后缀时缓存文件名丢后缀。
+    // 这里统一归一化：mime 按扩展名纠正、补 filename/ImageSize/
+    // Animated/Video 属性、文件双目录落盘、attachPath 指向落盘副本。
+    // ==================================================================
+    private static String localMimeForExtension(String ext) {
+        if (ext == null) {
+            return null;
+        }
+        switch (ext.toLowerCase(Locale.US)) {
+            case "tgs": return "application/x-tgsticker";
+            case "webm": return "video/webm";
+            case "gif": return "image/gif";
+            case "webp": return "image/webp";
+            case "png": return "image/png";
+            case "jpg":
+            case "jpeg": return "image/jpeg";
+            case "heic": return "image/heic";
+            case "heif": return "image/heif";
+            case "avif": return "image/avif";
+            case "bmp": return "image/bmp";
+            case "svg": return "image/svg+xml";
+            case "mp4": return "video/mp4";
+            case "mov": return "video/quicktime";
+            case "mkv": return "video/x-matroska";
+            case "mp3": return "audio/mpeg";
+            case "ogg": return "audio/ogg";
+            case "opus": return "audio/opus";
+            case "m4a": return "audio/m4a";
+            case "flac": return "audio/flac";
+            case "wav": return "audio/wav";
+            default: return null;
+        }
+    }
+
+    private static String extensionOfPath(String path) {
+        if (path == null) {
+            return "";
+        }
+        String name = path;
+        int query = name.indexOf('?');
+        if (query != -1) {
+            name = name.substring(0, query);
+        }
+        int dot = name.lastIndexOf('.');
+        int slash = name.lastIndexOf('/');
+        if (dot == -1 || dot < slash || dot == name.length() - 1) {
+            return "";
+        }
+        return name.substring(dot + 1).toLowerCase(Locale.US);
+    }
+
+    private boolean hasDocumentAttribute(TLRPC.TL_document document, Class<?> type) {
+        if (document.attributes != null) {
+            for (TLRPC.DocumentAttribute attribute : document.attributes) {
+                if (type.isInstance(attribute)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 把 params.path（文件路径或 content:// uri）落到本地文件；失败回 null。
+    private File materializeLocalSendFile(String path, String ext) {
+        try {
+            if (path == null || path.length() == 0) {
+                return null;
+            }
+            if (path.startsWith("content://")) {
+                File target = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE),
+                        "local_send_" + nextLocalDocumentId()
+                                + (ext.length() > 0 ? "." + ext : ""));
+                InputStream in = ApplicationLoader.applicationContext
+                        .getContentResolver().openInputStream(Uri.parse(path));
+                if (in == null) {
+                    return null;
+                }
+                FileOutputStream out = new FileOutputStream(target);
+                byte[] buffer = new byte[32768];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                out.close();
+                in.close();
+                return target.exists() && target.length() > 0 ? target : null;
+            }
+            File file = new File(path);
+            return file.exists() && file.length() > 0 ? file : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * document 发送归一化，返回应写入 message.attachPath 的本地路径
+     * （无可用文件时回原 path 或空串，不静默吞消息）。
+     */
+    private String normalizeLocalDocument(TLRPC.TL_document document, String path) {
+        try {
+            if (document.attributes == null) {
+                document.attributes = new ArrayList<>();
+            }
+            if (document.id == 0) {
+                document.id = nextLocalDocumentId();
+                document.access_hash = document.id;
+                if (document.dc_id == 0) {
+                    document.dc_id = 2;
+                }
+            }
+            if (document.access_hash == 0) {
+                document.access_hash = document.id;
+            }
+            if (document.file_reference == null) {
+                document.file_reference = new byte[0];
+            }
+            if (document.date == 0) {
+                document.date = nowSec();
+            }
+            // 扩展名来源：实际路径 > filename 属性 > mime 反推。
+            String ext = extensionOfPath(path);
+            TLRPC.TL_documentAttributeFilename filenameAttr = null;
+            for (TLRPC.DocumentAttribute attribute : document.attributes) {
+                if (attribute instanceof TLRPC.TL_documentAttributeFilename) {
+                    filenameAttr = (TLRPC.TL_documentAttributeFilename) attribute;
+                    break;
+                }
+            }
+            if (ext.length() == 0 && filenameAttr != null) {
+                ext = extensionOfPath(filenameAttr.file_name);
+            }
+            String mimeForExt = localMimeForExtension(ext);
+            if (mimeForExt != null && (document.mime_type == null
+                    || document.mime_type.length() == 0
+                    || "application/octet-stream".equals(document.mime_type)
+                    || !mimeForExt.equals(document.mime_type)
+                    && ("application/x-tgsticker".equals(mimeForExt)
+                    || "image/gif".equals(mimeForExt)
+                    || "video/webm".equals(mimeForExt)))) {
+                document.mime_type = mimeForExt;
+            }
+            if (document.mime_type == null || document.mime_type.length() == 0) {
+                document.mime_type = "application/octet-stream";
+            }
+            if (filenameAttr == null) {
+                filenameAttr = new TLRPC.TL_documentAttributeFilename();
+                filenameAttr.file_name = "file" + (ext.length() > 0 ? "." + ext : "");
+                document.attributes.add(filenameAttr);
+            } else if (ext.length() > 0 && extensionOfPath(filenameAttr.file_name).length() == 0) {
+                filenameAttr.file_name = (filenameAttr.file_name != null
+                        && filenameAttr.file_name.length() > 0
+                        ? filenameAttr.file_name : "file") + "." + ext;
+            }
+            // 源文件：params.path 优先；贴纸/图标发送 path 为空时走注册表。
+            File source = materializeLocalSendFile(path, ext);
+            if (source == null) {
+                TLRPC.Document registryDocument = getLocalIconDocumentById(document.id);
+                if (registryDocument != null && registryDocument.localPath != null) {
+                    source = new File(registryDocument.localPath);
+                    if (!source.exists()) {
+                        source = null;
+                    }
+                }
+            }
+            if (source != null) {
+                document.size = source.length();
+                // 图片尺寸属性（gif/webp/png/jpg/heic/avif/bmp 等可解码格式）。
+                if (document.mime_type.startsWith("image/")
+                        && !hasDocumentAttribute(document,
+                        TLRPC.TL_documentAttributeImageSize.class)) {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(source.getAbsolutePath(), bounds);
+                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                        TLRPC.TL_documentAttributeImageSize imageSize =
+                                new TLRPC.TL_documentAttributeImageSize();
+                        imageSize.w = bounds.outWidth;
+                        imageSize.h = bounds.outHeight;
+                        document.attributes.add(imageSize);
+                    }
+                }
+                // 视频属性（webm/mp4/mov/mkv 且不是贴纸时补宽高时长）。
+                if (document.mime_type.startsWith("video/")
+                        && !hasDocumentAttribute(document,
+                        TLRPC.TL_documentAttributeVideo.class)
+                        && !hasDocumentAttribute(document,
+                        TLRPC.TL_documentAttributeSticker.class)
+                        && !hasDocumentAttribute(document,
+                        TLRPC.TL_documentAttributeCustomEmoji.class)) {
+                    TLRPC.TL_documentAttributeVideo video =
+                            new TLRPC.TL_documentAttributeVideo();
+                    video.supports_streaming = true;
+                    MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                    try {
+                        retriever.setDataSource(source.getAbsolutePath());
+                        String width = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                        String height = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                        String duration = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_DURATION);
+                        video.w = width != null ? Integer.parseInt(width) : 0;
+                        video.h = height != null ? Integer.parseInt(height) : 0;
+                        video.duration = duration != null
+                                ? (int) (Long.parseLong(duration) / 1000) : 0;
+                    } catch (Exception ignored) {
+                    } finally {
+                        try {
+                            retriever.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    document.attributes.add(video);
+                }
+                // 动画属性：gif/tgs 按动画气泡渲染（webm 贴纸已有 sticker 属性）。
+                if (("image/gif".equals(document.mime_type)
+                        || "application/x-tgsticker".equals(document.mime_type))
+                        && !hasDocumentAttribute(document,
+                        TLRPC.TL_documentAttributeAnimated.class)) {
+                    document.attributes.add(new TLRPC.TL_documentAttributeAnimated());
+                }
+                // 双目录落盘：document/video 目录 + cache 目录，文件名与
+                // FileLoader.getAttachFileName 同口径（dc_id_id.ext）。
+                String fileName = FileLoader.getAttachFileName(document);
+                int storeType = document.mime_type.startsWith("video/")
+                        ? FileLoader.MEDIA_DIR_VIDEO : FileLoader.MEDIA_DIR_DOCUMENT;
+                File stored = new File(FileLoader.getDirectory(storeType), fileName);
+                copyFileIfNeeded(source, stored);
+                copyFileIfNeeded(source, new File(
+                        FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), fileName));
+                if (stored.exists() && stored.length() > 0) {
+                    document.localPath = stored.getAbsolutePath();
+                    return stored.getAbsolutePath();
+                }
+                document.localPath = source.getAbsolutePath();
+                return source.getAbsolutePath();
+            }
+            return path != null ? path : "";
+        } catch (Exception ignored) {
+            return path != null ? path : "";
+        }
+    }
+
     // phase3：媒体发送本地落盘（图片/相册/文件/语音/贴纸统一入口）。
     // prepare 链已造好 photo/document 与本地缓存文件，这里只组 TL_message。
     public void sendLocalMediaMessage(SendMessagesHelper.SendMessageParams params) {
@@ -855,12 +1215,25 @@ public class LocalMode {
                 : (params.message != null ? params.message : "");
         message.entities = params.entities;
         if (params.photo != null) {
+            // round2-c：generatePhotoSizes 造的 photo id/access_hash 为 0，
+            // 落盘重读/转发/引用时按 id 找图会串位；补本地 id。
+            if (params.photo.id == 0) {
+                params.photo.id = nextLocalDocumentId();
+                params.photo.access_hash = params.photo.id;
+            }
+            if (params.photo.file_reference == null) {
+                params.photo.file_reference = new byte[0];
+            }
+            if (params.photo.date == 0) {
+                params.photo.date = nowSec();
+            }
             TLRPC.TL_messageMediaPhoto media = new TLRPC.TL_messageMediaPhoto();
             media.flags |= 3;
             media.spoiler = params.hasMediaSpoilers;
             media.photo = params.photo;
             message.media = media;
-            if (params.path != null && params.path.length() > 0) {
+            if (params.path != null && params.path.length() > 0
+                    && new File(params.path).exists()) {
                 message.attachPath = params.path;
             } else if (params.photo.sizes != null && !params.photo.sizes.isEmpty()) {
                 TLRPC.FileLocation location = params.photo.sizes.get(params.photo.sizes.size() - 1).location;
@@ -869,20 +1242,17 @@ public class LocalMode {
                             .getPathToAttach(location, true).toString();
                 }
             }
+            if (message.attachPath == null) {
+                message.attachPath = "";
+            }
         } else if (params.document != null) {
             TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
             media.flags |= 3;
             media.spoiler = params.hasMediaSpoilers;
             media.document = params.document;
             message.media = media;
-            message.attachPath = params.path != null ? params.path : "";
-            if (params.document.id == 0) {
-                params.document.id = nextLocalDocumentId();
-                params.document.access_hash = params.document.id;
-                if (params.document.file_reference == null) {
-                    params.document.file_reference = new byte[0];
-                }
-            }
+            // round2-c：mime/属性/双目录落盘统一归一化（见 normalizeLocalDocument）。
+            message.attachPath = normalizeLocalDocument(params.document, params.path);
         } else if (params.location != null) {
             // impl3：实时位置本地降级为静态位置（无广播链，不假装在共享）。
             if (params.location instanceof TLRPC.TL_messageMediaGeoLive) {
@@ -1126,7 +1496,7 @@ public class LocalMode {
         message.entities = params.entities;
         applyEntities(message, dialogId);
         applyReply(message, params);
-        // phase3：正常模式封禁模拟，发送中 15 秒后失败；调试照常双勾。
+        // phase3：正常模式封禁模拟，发送中 6.5 秒后失败；调试照常双勾。
         putMessageWithAllocatedId(dialogId, message, isNormalMode());
     }
 
@@ -1192,7 +1562,12 @@ public class LocalMode {
     // ------------------------------------------------------------------
     public boolean updateSelfProfile(String name, boolean premium) {
         try {
-            TLRPC.User user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            // round2-a：优先内存表对象（与资料页同源），config 快照
+            // 可能旧于库行，拿它落盘会把新字段整份覆盖回旧值。
+            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(selfId());
+            if (user == null) {
+                user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            }
             if (user == null) {
                 return false;
             }
@@ -1201,11 +1576,10 @@ public class LocalMode {
             }
             user.premium = premium;
             fixUserFlags(user);
-            MessagesController.getInstance(currentAccount).putUser(user, false);
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-            UserConfig.getInstance(currentAccount).saveConfig(false);
+            syncSelfUser(user);
             return true;
         } catch (Exception e) {
             return false;
@@ -1229,6 +1603,40 @@ public class LocalMode {
 
     public void setDebugRowVisible(boolean visible) {
         getPrefs().edit().putBoolean(KEY_DEBUG_ROW_VISIBLE, visible).commit();
+    }
+
+    // round2-a：帮助区连点计数收口在此（原计数在 SettingsActivity
+    // fragment 字段里）。真机失效根因：同名「向我们提问」
+    // (R.string.AskAQuestion) 有两处——设置页 id=17 与个人资料页
+    // questionRow（资料页帮助区 question/faq/policy 三行），旧版只
+    // 在设置页计数，资料页那行点多少次都走原生支持弹窗、永不切换，
+    // 调试行遂"常显藏不掉"；且 fragment 重建即清零。计数放
+    // LocalMode 实例后两处共用、跨页面重建不清零。3 次（间隔
+    // ≤3 秒）切换显隐并持久化，Toast 明示结果免得点了没反馈；
+    // 返回 true 表示本次点击完成了切换，宿主据此刷新列表。
+    private int debugHelpTapCount;
+    private long debugHelpTapTime;
+
+    public boolean onDebugHelpRowTap() {
+        long now = System.currentTimeMillis();
+        if (now - debugHelpTapTime > 3000) {
+            debugHelpTapCount = 0;
+        }
+        debugHelpTapTime = now;
+        debugHelpTapCount++;
+        if (debugHelpTapCount < 3) {
+            return false;
+        }
+        debugHelpTapCount = 0;
+        boolean visible = !isDebugRowVisible();
+        setDebugRowVisible(visible);
+        try {
+            Toast.makeText(ApplicationLoader.applicationContext,
+                    visible ? "调试模式行已显示" : "调试模式行已隐藏",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Exception ignored) {
+        }
+        return true;
     }
 
     public boolean isDebugEnabled() {
@@ -1318,9 +1726,11 @@ public class LocalMode {
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-                if (userId == selfId()) {
-                    UserConfig.getInstance(currentAccount).saveConfig(false);
-                } else {
+            if (userId == selfId()) {
+                // round2-a：saveConfig(false) 不写 prefs "user" 串，
+                // 旧版改完重启回退；syncSelfUser 四处同源落盘。
+                syncSelfUser(user);
+            } else {
                     ensureLocalContact(userId);
                 }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
@@ -1332,6 +1742,112 @@ public class LocalMode {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // round2-b：在线状态可改（更改联系人/我的资料对话框共用，自己同理）。
+    // TLRPC 语义（ea76bc3 TLRPC.java UserStatus 基类 L31227 起）：Online 与
+    // Offline 共用 expires 字段、无 was_online 字段——Online.expires 是在线
+    // 过期时刻，Offline.expires 是上次上线时刻；Recently 只序列化
+    // flags/by_me，expires 恒 0。原生渲染 LocaleController.formatUserStatus
+    // 只看 expires 与当前时刻：>now 显示 R.string.Online（在线），Recently
+    // （expires 0→-100）显示 R.string.Lately（最近曾上线），Offline 显示
+    // formatDateOnline 的 R.string.LastSeenFormatted（最近上线于 今天/
+    // 昨天/日期 时刻）。原生安卓没有「X 分钟前上线」渲染：LastSeenMinutes/
+    // LastSeenHours 只剩注释代码、strings.xml 与 zh_hans.xml 均无此串，
+    // 故分钟数按 PC 口径落 was_online=now-N 分钟，文案走安卓官方串。
+    // ------------------------------------------------------------------
+    public static final int LOCAL_STATUS_ONLINE = 0;
+    public static final int LOCAL_STATUS_RECENTLY = 1;
+    public static final int LOCAL_STATUS_MINUTES_AGO = 2;
+    // 分钟数上限 5 年：防 minutes*60 溢出，超限钳制不报错。
+    private static final int LOCAL_STATUS_MAX_MINUTES_AGO = 5 * 365 * 24 * 60;
+
+    public boolean setUserOnlineStatus(long userId, int mode, int minutesAgo) {
+        try {
+            MessagesController controller = MessagesController.getInstance(currentAccount);
+            TLRPC.User user = controller.getUser(userId);
+            if (user == null && userId == selfId()) {
+                user = UserConfig.getInstance(currentAccount).getCurrentUser();
+            }
+            if (user == null) {
+                return false;
+            }
+            TLRPC.UserStatus status;
+            if (mode == LOCAL_STATUS_ONLINE) {
+                TLRPC.TL_userStatusOnline online = new TLRPC.TL_userStatusOnline();
+                // 与种号/造联系人一致：MAX_VALUE 永不过期，不随时间翻离线。
+                online.expires = Integer.MAX_VALUE;
+                status = online;
+            } else if (mode == LOCAL_STATUS_RECENTLY) {
+                TLRPC.TL_userStatusRecently recently = new TLRPC.TL_userStatusRecently();
+                recently.by_me = false;
+                // expires 保持 0（线格式不存此字段）；formatUserStatus
+                // 首次渲染时自行映射为 -100，存库重读仍为 0，重启稳定。
+                status = recently;
+            } else if (mode == LOCAL_STATUS_MINUTES_AGO) {
+                int minutes = Math.max(1, Math.min(minutesAgo, LOCAL_STATUS_MAX_MINUTES_AGO));
+                TLRPC.TL_userStatusOffline offline = new TLRPC.TL_userStatusOffline();
+                offline.expires = nowSec() - minutes * 60;
+                status = offline;
+            } else {
+                return false;
+            }
+            user.status = status;
+            if (user.access_hash == 0) {
+                user.access_hash = user.id;
+            }
+            fixUserFlags(user);
+            controller.putUser(user, false);
+            ArrayList<TLRPC.User> users = new ArrayList<>();
+            users.add(user);
+            MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
+            if (userId == selfId()) {
+                // round2 合并裁决（B×A）：B 原版手动同步 status 到
+                // currentUser 再 saveConfig(false)，但 round2-a 查明
+                // saveConfig(false) 不写 prefs "user" 串，状态重启
+                // 仍回退。改走 A 的 syncSelfUser 四处同源收口
+                // （内存表/currentUser/prefs 真写/库行已在上方写）。
+                syncSelfUser(user);
+            }
+            // UPDATE_MASK_STATUS 是聊天顶栏（ChatActivity updateSubtitle）、
+            // 资料页（ProfileActivity updateProfileData）、对话列表
+            // （DialogsActivity updateVisibleRows+在线排序）、联系人页
+            // 共同监听的掩码；dialogsNeedReload 与改资料既有口径一致。
+            NotificationCenter.getInstance(currentAccount).postNotificationName(
+                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_STATUS);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // 对话框单选结果落盘：未选任何一项（原状态不在三类内，如一周内/
+    // 一月内/隐藏）返回 true 表示不改；选了分钟数但填的不是正整数
+    // 返回 false，调用方提示且其余资料照常保存。
+    private boolean applyOnlineStatusSelection(long userId, RadioGroup group, EditText minutesField,
+                                               int onlineRadioId, int recentlyRadioId, int minutesRadioId) {
+        int checkedId = group.getCheckedRadioButtonId();
+        if (checkedId == onlineRadioId) {
+            return setUserOnlineStatus(userId, LOCAL_STATUS_ONLINE, 0);
+        }
+        if (checkedId == recentlyRadioId) {
+            return setUserOnlineStatus(userId, LOCAL_STATUS_RECENTLY, 0);
+        }
+        if (checkedId == minutesRadioId) {
+            int minutes;
+            try {
+                minutes = Integer.parseInt(minutesField.getText().toString().trim());
+            } catch (Exception e) {
+                return false;
+            }
+            if (minutes <= 0) {
+                return false;
+            }
+            return setUserOnlineStatus(userId, LOCAL_STATUS_MINUTES_AGO, minutes);
+        }
+        return true;
     }
 
     // phase2：改群资料（群名；头像走 setChatAvatarFromUri）。
@@ -1466,9 +1982,9 @@ public class LocalMode {
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-                if (userId == selfId()) {
-                    UserConfig.getInstance(currentAccount).saveConfig(false);
-                }
+            if (userId == selfId()) {
+                syncSelfUser(user);
+            }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
@@ -1750,7 +2266,7 @@ public class LocalMode {
                     .show();
         }
 
-        /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、头像。 */
+        /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、在线状态、头像。 */
     public void showEditUserDialog(BaseFragment fragment, long userId, Runnable onDone) {
         Activity activity = fragment != null ? fragment.getParentActivity() : null;
         // phase3：正常模式改自己资料弹封禁框（本地编辑表单统一收口）。
@@ -1781,6 +2297,50 @@ public class LocalMode {
         premiumCheck.setText("会员（Premium 星标）");
         premiumCheck.setChecked(user.premium);
         layout.addView(premiumCheck);
+        // round2-b：在线状态单选。在线/最近曾上线直接用原生字符串
+        // （与 formatUserStatus 同串同 key，中文包即「在线」/
+        // 「最近曾上线」）；分钟数无原生串，标签与表单其余项一致
+        // 用硬中文，保存后顶栏/资料页显示「最近上线于 时刻」。
+        TextView statusLabel = new TextView(activity);
+        statusLabel.setText("在线状态");
+        layout.addView(statusLabel);
+        RadioGroup statusGroup = new RadioGroup(activity);
+        statusGroup.setOrientation(LinearLayout.VERTICAL);
+        RadioButton onlineRadio = new RadioButton(activity);
+        onlineRadio.setId(View.generateViewId());
+        onlineRadio.setText(LocaleController.getString("Online", R.string.Online));
+        statusGroup.addView(onlineRadio);
+        RadioButton recentlyRadio = new RadioButton(activity);
+        recentlyRadio.setId(View.generateViewId());
+        recentlyRadio.setText(LocaleController.getString("Lately", R.string.Lately));
+        statusGroup.addView(recentlyRadio);
+        RadioButton minutesRadio = new RadioButton(activity);
+        minutesRadio.setId(View.generateViewId());
+        minutesRadio.setText("离线（多少分钟前上线）");
+        statusGroup.addView(minutesRadio);
+        layout.addView(statusGroup);
+        final int onlineRadioId = onlineRadio.getId();
+        final int recentlyRadioId = recentlyRadio.getId();
+        final int minutesRadioId = minutesRadio.getId();
+        // 按当前 user.status 预填：expires>now 在线；Recently 或
+        // expires=-100/-1000 最近曾上线；Offline 且 expires>0 分钟数
+        // 反推；其余（一周内/一月内/隐藏/空）不预选，保存不改状态。
+        int statusNow = nowSec();
+        String minutesPrefill = "";
+        if (user.status != null && user.status.expires > statusNow) {
+            statusGroup.check(onlineRadioId);
+        } else if (user.status instanceof TLRPC.TL_userStatusRecently
+                || (user.status != null && (user.status.expires == -100 || user.status.expires == -1000))) {
+            statusGroup.check(recentlyRadioId);
+        } else if (user.status != null && user.status.expires > 0) {
+            statusGroup.check(minutesRadioId);
+            minutesPrefill = String.valueOf(Math.max(1, (statusNow - user.status.expires + 30) / 60));
+        }
+        EditText minutesEdit = addEditField(activity, layout, "分钟数，如 5=5 分钟前、120=2 小时前",
+                minutesPrefill, InputType.TYPE_CLASS_NUMBER);
+        minutesEdit.setEnabled(statusGroup.getCheckedRadioButtonId() == minutesRadioId);
+        statusGroup.setOnCheckedChangeListener((group, checkedId) ->
+                minutesEdit.setEnabled(checkedId == minutesRadioId));
         Button avatarButton = new Button(activity);
         avatarButton.setText("更换头像");
         layout.addView(avatarButton);
@@ -1799,7 +2359,11 @@ public class LocalMode {
                             usernameEdit.getText().toString(),
                             phoneEdit.getText().toString(),
                             premiumCheck.isChecked());
-                    Toast.makeText(activity, ok ? "资料已更新" : "保存失败", Toast.LENGTH_SHORT).show();
+                    boolean statusOk = applyOnlineStatusSelection(userId, statusGroup, minutesEdit,
+                            onlineRadioId, recentlyRadioId, minutesRadioId);
+                    Toast.makeText(activity, !ok ? "保存失败"
+                            : (statusOk ? "资料已更新" : "资料已更新，分钟数无效，在线状态未更改"),
+                            Toast.LENGTH_SHORT).show();
                     if (onDone != null) {
                         onDone.run();
                     }
@@ -1814,6 +2378,8 @@ public class LocalMode {
                     usernameEdit.getText().toString(),
                     phoneEdit.getText().toString(),
                     premiumCheck.isChecked());
+            applyOnlineStatusSelection(userId, statusGroup, minutesEdit,
+                    onlineRadioId, recentlyRadioId, minutesRadioId);
             dialog.dismiss();
             startAvatarPick(fragment, 0, userId, null, onDone);
         });
@@ -1824,6 +2390,8 @@ public class LocalMode {
                     usernameEdit.getText().toString(),
                     phoneEdit.getText().toString(),
                     premiumCheck.isChecked());
+            applyOnlineStatusSelection(userId, statusGroup, minutesEdit,
+                    onlineRadioId, recentlyRadioId, minutesRadioId);
             dialog.dismiss();
             showEmojiStatusPicker(fragment, userId, onDone);
         });
@@ -1960,7 +2528,17 @@ public class LocalMode {
     public static final int REQUEST_LOCAL_ICON_ZIP = 9908;
     public static final int REQUEST_LOCAL_ICON_SINGLE = 9909;
     public static final int REQUEST_LOCAL_ICON_TREE = 9910;
-    private static final String KEY_ICON_SEEDED = "local_icon_seeded_v1";
+    // round2-c：旧版单一布尔标记 local_icon_seeded_v1 有毒——播种失败
+    // （zip 缺失/读一半/注册全灭）也置 true，老用户选择器永远空且永不
+    // 重试。改按包版本标记：标记值 = 该包期望条数，且必须与注册表实际
+    // 条数同时达标才算播完；任一不达标下次启动/打开选择器自动补播
+    // （registerIconFile 按 sha256 去重，补播不产生重复图标）。
+    // 新增种子包只需在此加一行（包名 = zip 内目录名，条数 = manifest
+    // stickers 条数），老用户增量补播自动覆盖。
+    private static final String KEY_ICON_SEEDED_PACK_PREFIX = "local_icon_seeded_pack_v2_";
+    private static final String[] ICON_SEED_PACK_NAMES = {"AnimatedEmoji", "HotCherry", "xizimb2"};
+    private static final int[] ICON_SEED_PACK_COUNTS = {200, 34, 200};
+    private static boolean iconSeedingRunning;
     private static long pendingIconTargetUserId;
     private static Runnable pendingIconDone;
     private JSONObject iconRegistryCache;
@@ -2050,6 +2628,9 @@ public class LocalMode {
         if (lower.endsWith(".webm")) return "webm";
         if (lower.endsWith(".webp")) return "webp";
         if (lower.endsWith(".png")) return "png";
+        // round2-c：导入图标补 gif/jpg（渲染走 AnimatedEmojiDrawable 本地分支）。
+        if (lower.endsWith(".gif")) return "gif";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "jpg";
         return null;
     }
 
@@ -2057,6 +2638,8 @@ public class LocalMode {
         if ("tgs".equals(ext)) return "application/x-tgsticker";
         if ("webm".equals(ext)) return "video/webm";
         if ("webp".equals(ext)) return "image/webp";
+        if ("gif".equals(ext)) return "image/gif";
+        if ("jpg".equals(ext)) return "image/jpeg";
         return "image/png";
     }
 
@@ -2074,7 +2657,7 @@ public class LocalMode {
         return true;
     }
 
-    private JSONObject findIconPack(String name) {
+    private synchronized JSONObject findIconPack(String name) {
         try {
             JSONArray packs = loadIconRegistry().getJSONArray("packs");
             for (int i = 0; i < packs.length(); i++) {
@@ -2088,7 +2671,7 @@ public class LocalMode {
         return null;
     }
 
-    private JSONObject ensureIconPack(String name, String title, String kind, boolean official) {
+    private synchronized JSONObject ensureIconPack(String name, String title, String kind, boolean official) {
         JSONObject pack = findIconPack(name);
         if (pack != null) {
             return pack;
@@ -2106,7 +2689,7 @@ public class LocalMode {
         return pack;
     }
 
-    private HashSet<String> packShaSnapshot(JSONObject pack) {
+    private synchronized HashSet<String> packShaSnapshot(JSONObject pack) {
         HashSet<String> set = new HashSet<>();
         try {
             JSONObject docs = loadIconRegistry().getJSONObject("docs");
@@ -2123,7 +2706,7 @@ public class LocalMode {
     }
 
     // 注册一个图标文件；同包 hash 已存在（快照语义）跳过返回 0。
-    private long registerIconFile(JSONObject pack, String fileName, byte[] bytes,
+    private synchronized long registerIconFile(JSONObject pack, String fileName, byte[] bytes,
                                   String alt, int width, int height, HashSet<String> shaSnapshot) {
         try {
             String ext = iconExt(fileName);
@@ -2180,10 +2763,31 @@ public class LocalMode {
         sticker.alt = doc.optString("alt", "");
         sticker.stickerset = new TLRPC.TL_inputStickerSetEmpty();
         document.attributes.add(sticker);
-        if ("tgs".equals(doc.optString("ext"))) {
-            TLRPC.TL_documentAttributeFilename filename = new TLRPC.TL_documentAttributeFilename();
-            filename.file_name = "AnimatedSticker.tgs";
-            document.attributes.add(filename);
+        // round2-c：filename 属性对所有格式都加。FileLoader.getAttachFileName
+        // 靠 filename 后缀拼缓存文件名（2_<id>.<ext>），无后缀时
+        // getExtensionByMimeType 只认 mp4/mkv/ogg，webm/webp/png 图标的
+        // 缓存文件名会丢后缀，与预置文件对不上、渲染空白。
+        String ext = doc.optString("ext", "tgs");
+        TLRPC.TL_documentAttributeFilename filename = new TLRPC.TL_documentAttributeFilename();
+        filename.file_name = ("tgs".equals(ext) ? "AnimatedSticker." : "sticker.") + ext;
+        document.attributes.add(filename);
+        if ("webm".equals(ext)) {
+            // 视频贴纸/自定义表情的原生形态带 Video 属性（宽高/时长），
+            // 缺它时部分渲染/播放路径按普通文件处理。
+            TLRPC.TL_documentAttributeVideo video = new TLRPC.TL_documentAttributeVideo();
+            video.w = size.w;
+            video.h = size.h;
+            video.duration = 0;
+            video.supports_streaming = true;
+            document.attributes.add(video);
+        }
+        // localPath 是 TLRPC.Document 的本地字段（不序列化）：置源文件路径后
+        // FileLoader.getPathToAttach(document) 与本地 loadFile 直接命中源文件，
+        // 不依赖缓存目录副本是否被清。消息落盘重读后该字段为空，靠
+        // restoreIconCacheFile 预置的双目录副本兜底。
+        File source = new File(iconDir(), docId + "." + ext);
+        if (source.exists()) {
+            document.localPath = source.getAbsolutePath();
         }
         return document;
     }
@@ -2191,39 +2795,75 @@ public class LocalMode {
     private void restoreIconCacheFile(long docId, JSONObject doc) {
         try {
             File source = new File(iconDir(), docId + "." + doc.optString("ext", "tgs"));
-            if (!source.exists()) {
+            if (!source.exists() || source.length() == 0) {
                 return;
             }
-            File cache = FileLoader.getInstance(currentAccount)
-                    .getPathToAttach(buildIconDocument(docId, doc), null, false, true);
-            if (cache == null || (cache.exists() && cache.length() == source.length())) {
+            // round2-c：双目录预置。旧版只写 getPathToAttach(doc,null,false,true)
+            // = MEDIA_DIR_DOCUMENT/VIDEO，而 ImageLoader 对 cacheType!=0 的
+            // AnimatedEmoji 先查 MEDIA_DIR_CACHE/<2_id.ext>，查不到才走
+            // FileLoader.loadFile 本地分支；两处都预置后任一路径直接命中，
+            // 不再依赖 fileDidLoaded 回调时序。目录按 FileLoader 同口径：
+            // video/webm -> VIDEO，其余 -> DOCUMENT，另加 CACHE。
+            TLRPC.TL_document document = buildIconDocument(docId, doc);
+            String fileName = FileLoader.getAttachFileName(document);
+            int storeType = "video/webm".equals(document.mime_type)
+                    ? FileLoader.MEDIA_DIR_VIDEO : FileLoader.MEDIA_DIR_DOCUMENT;
+            copyFileIfNeeded(source, new File(FileLoader.getDirectory(storeType), fileName));
+            copyFileIfNeeded(source, new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), fileName));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void copyFileIfNeeded(File source, File target) {
+        try {
+            if (source == null || target == null || !source.exists() || source.length() == 0) {
                 return;
             }
-            if (cache.getParentFile() != null) {
-                cache.getParentFile().mkdirs();
+            if (target.exists() && target.length() == source.length()) {
+                return;
             }
-            FileOutputStream out = new FileOutputStream(cache);
-            out.write(readAllBytes(source));
+            if (target.getParentFile() != null) {
+                target.getParentFile().mkdirs();
+            }
+            InputStream in = new java.io.FileInputStream(source);
+            FileOutputStream out = new FileOutputStream(target);
+            byte[] buffer = new byte[32768];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
             out.close();
+            in.close();
         } catch (Exception ignored) {
         }
     }
 
     // 启动/导入后全量重喂 fetcher + 补缓存文件（幂等）。
+    // round2-c 根因修复：EmojiDocumentFetcher.processDocuments 有主线程门
+    // （checkThread，非主线程静默 return），旧版播种线程直接调用等于没喂；
+    // 列表/顶栏/资料页用 set(documentId) 走 fetcher，缓存未命中就去查
+    // animated_emoji 库（本地图标从未入库）再发网络请求（本地总闸静默
+    // 丢弃、无回调），图标永远空白。改切主线程喂入，processDocuments
+    // 同时会回调已在等待的 drawable。
     public void refreshIconDocuments() {
         try {
-            JSONObject docs = loadIconRegistry().getJSONObject("docs");
             ArrayList<TLRPC.Document> documents = new ArrayList<>();
-            Iterator<String> keys = docs.keys();
-            while (keys.hasNext()) {
-                String key = keys.next();
-                long docId = Long.parseLong(key);
-                JSONObject doc = docs.getJSONObject(key);
-                restoreIconCacheFile(docId, doc);
-                documents.add(buildIconDocument(docId, doc));
+            synchronized (this) {
+                JSONObject docs = loadIconRegistry().getJSONObject("docs");
+                Iterator<String> keys = docs.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    long docId = Long.parseLong(key);
+                    JSONObject doc = docs.getJSONObject(key);
+                    restoreIconCacheFile(docId, doc);
+                    documents.add(buildIconDocument(docId, doc));
+                }
             }
             if (!documents.isEmpty()) {
-                AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).processDocuments(documents);
+                final ArrayList<TLRPC.Document> documentsFinal = documents;
+                AndroidUtilities.runOnUIThread(() ->
+                        AnimatedEmojiDrawable.getDocumentFetcher(currentAccount)
+                                .processDocuments(documentsFinal));
             }
         } catch (Exception ignored) {
         }
@@ -2244,7 +2884,7 @@ public class LocalMode {
         return LOCAL_ID_BASE + 800_000_000L + (packName != null ? (packName.hashCode() & 0xFFFFFF) : 0);
     }
 
-    public ArrayList<TLRPC.TL_messages_stickerSet> buildLocalStickerSets() {
+    public synchronized ArrayList<TLRPC.TL_messages_stickerSet> buildLocalStickerSets() {
         ArrayList<TLRPC.TL_messages_stickerSet> result = new ArrayList<>();
         try {
             JSONObject registry = loadIconRegistry();
@@ -2322,7 +2962,7 @@ public class LocalMode {
     }
 
     // 按 alt（表情）找注册表文档，供本地反应图标/选择器复用真实动画文件。
-    public TLRPC.Document getLocalIconDocumentByAlt(String alt) {
+    public synchronized TLRPC.Document getLocalIconDocumentByAlt(String alt) {
         if (alt == null) {
             return null;
         }
@@ -2344,7 +2984,24 @@ public class LocalMode {
         return null;
     }
 
-    public ArrayList<Long> getLocalIconDocumentIds(int limit) {
+    // round2-c：按 id 取注册表文档，供 AnimatedEmojiDrawable fetcher 本地
+    // 直达（重启后、播种未完、缓存被清时 set(documentId) 也能拿到 document，
+    // 不再等网络回调）。顺带补双目录缓存文件。
+    public synchronized TLRPC.Document getLocalIconDocumentById(long docId) {
+        try {
+            JSONObject doc = loadIconRegistry().getJSONObject("docs")
+                    .optJSONObject(String.valueOf(docId));
+            if (doc == null) {
+                return null;
+            }
+            restoreIconCacheFile(docId, doc);
+            return buildIconDocument(docId, doc);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public synchronized ArrayList<Long> getLocalIconDocumentIds(int limit) {
         ArrayList<Long> result = new ArrayList<>();
         try {
             JSONArray packs = loadIconRegistry().getJSONArray("packs");
@@ -2362,26 +3019,113 @@ public class LocalMode {
         return result;
     }
 
+    // 注册表中某包实际有效条数（doc 记录存在且源文件还在）。
+    private synchronized int iconPackDocCount(String packName) {
+        try {
+            JSONObject pack = findIconPack(packName);
+            if (pack == null) {
+                return 0;
+            }
+            JSONObject docs = loadIconRegistry().getJSONObject("docs");
+            JSONArray ids = pack.optJSONArray("docIds");
+            if (ids == null) {
+                return 0;
+            }
+            int count = 0;
+            for (int i = 0; i < ids.length(); i++) {
+                long docId = ids.getLong(i);
+                JSONObject doc = docs.optJSONObject(String.valueOf(docId));
+                if (doc != null && new File(iconDir(),
+                        docId + "." + doc.optString("ext", "tgs")).exists()) {
+                    count++;
+                }
+            }
+            return count;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    // 官方种子包是否全部播完（标记与实际条数双达标）。
+    private boolean iconSeedComplete() {
+        for (int i = 0; i < ICON_SEED_PACK_NAMES.length; i++) {
+            if (getPrefs().getInt(KEY_ICON_SEEDED_PACK_PREFIX + ICON_SEED_PACK_NAMES[i], 0)
+                    < ICON_SEED_PACK_COUNTS[i]
+                    || iconPackDocCount(ICON_SEED_PACK_NAMES[i]) < ICON_SEED_PACK_COUNTS[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public void ensureIconSeededAsync() {
+        ensureIconSeededAsync(null);
+    }
+
+    // round2-c：增量补播。全部播完时只重喂 fetcher（不读 zip）；
+    // 任一包未达标（新装/旧版毒标记/新增 xizimb2/注册表被清）才读 zip
+    // 逐包补齐，补完一包才给该包置标记，失败不置、下次自动重试。
+    // onDone 在 UI 线程回调（选择器补播完刷新用），可为 null。
+    public void ensureIconSeededAsync(Runnable onDone) {
+        synchronized (LocalMode.class) {
+            if (iconSeedingRunning) {
+                if (onDone != null) {
+                    // 已有播种在跑：等它结束再回调，避免选择器空等/重复播。
+                    new Thread(() -> {
+                        while (true) {
+                            synchronized (LocalMode.class) {
+                                if (!iconSeedingRunning) {
+                                    break;
+                                }
+                            }
+                            try {
+                                Thread.sleep(200);
+                            } catch (Exception ignored) {
+                                break;
+                            }
+                        }
+                        AndroidUtilities.runOnUIThread(onDone);
+                    }).start();
+                }
+                return;
+            }
+            iconSeedingRunning = true;
+        }
         new Thread(() -> {
             try {
-                if (!getPrefs().getBoolean(KEY_ICON_SEEDED, false)) {
+                if (!iconSeedComplete()) {
                     HashMap<String, byte[]> seedFiles = loadIconSeedZip();
-                    seedIconPackFromAssets("AnimatedEmoji", seedFiles);
-                    seedIconPackFromAssets("HotCherry", seedFiles);
+                    for (int i = 0; i < ICON_SEED_PACK_NAMES.length; i++) {
+                        String packName = ICON_SEED_PACK_NAMES[i];
+                        if (iconPackDocCount(packName) < ICON_SEED_PACK_COUNTS[i]) {
+                            seedIconPackFromAssets(packName, seedFiles);
+                        }
+                        if (iconPackDocCount(packName) >= ICON_SEED_PACK_COUNTS[i]) {
+                            getPrefs().edit().putInt(
+                                    KEY_ICON_SEEDED_PACK_PREFIX + packName,
+                                    ICON_SEED_PACK_COUNTS[i]).commit();
+                        }
+                    }
                     saveIconRegistry();
-                    getPrefs().edit().putBoolean(KEY_ICON_SEEDED, true).commit();
                 }
                 refreshIconDocuments();
             } catch (Exception ignored) {
+            } finally {
+                synchronized (LocalMode.class) {
+                    iconSeedingRunning = false;
+                }
+                if (onDone != null) {
+                    AndroidUtilities.runOnUIThread(onDone);
+                }
             }
         }).start();
     }
 
     // 官方种子单 zip asset（assets/localmode-icons.zip，内含
-    // AnimatedEmoji/、HotCherry/ 两目录）：一次读入内存按条目名索引，
-    // 两包播种共用、播完即释放；zip 缺失/损坏返回已读到的部分（可为空），
-    // 静默跳过不影响进主界面（原降级语义），导入路仍可用。
+    // AnimatedEmoji/、HotCherry/、xizimb2/ 三目录）：一次读入内存按条目名
+    // 索引，三包播种共用、播完即释放；zip 缺失/损坏返回已读到的部分
+    // （可为空），静默跳过不影响进主界面，导入路仍可用；未达标包不置
+    // 标记，下次启动/打开选择器自动重试（round2-c）。
     private HashMap<String, byte[]> loadIconSeedZip() {
         HashMap<String, byte[]> files = new HashMap<>();
         try {
@@ -2389,13 +3133,19 @@ public class LocalMode {
             InputStream in = context.getAssets().open("localmode-icons.zip");
             ZipInputStream zip = new ZipInputStream(in);
             ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null && files.size() < 600) {
+            while ((entry = zip.getNextEntry()) != null && files.size() < 800) {
                 String name = entry.getName();
                 String base = name.substring(name.lastIndexOf('/') + 1);
+                boolean seedPackEntry = false;
+                for (String packName : ICON_SEED_PACK_NAMES) {
+                    if (name.startsWith(packName + "/")) {
+                        seedPackEntry = true;
+                        break;
+                    }
+                }
                 if (entry.isDirectory() || base.length() == 0 || base.startsWith("._")
                         || name.contains("__MACOSX") || name.contains("..")
-                        || !(name.startsWith("AnimatedEmoji/")
-                        || name.startsWith("HotCherry/"))) {
+                        || !seedPackEntry) {
                     continue;
                 }
                 if ("manifest.json".equals(base) || iconExt(base) != null) {
@@ -2434,8 +3184,12 @@ public class LocalMode {
                 if (bytes == null) {
                     continue;
                 }
-                registerIconFile(pack, file, bytes, item.optString("emoji", ""),
+                long registeredId = registerIconFile(pack, file, bytes, item.optString("emoji", ""),
                         item.optInt("width", 0), item.optInt("height", 0), snapshot);
+                if (registeredId != 0) {
+                    // 快照随注册更新：manifest 内同文件重复出现也不重复注册。
+                    snapshot.add(sha256Hex(bytes));
+                }
             }
         } catch (Exception ignored) {
             // assets 种子缺失不许影响进主界面；导入路仍可用。
@@ -2481,9 +3235,21 @@ public class LocalMode {
             ArrayList<TLRPC.User> users = new ArrayList<>();
             users.add(user);
             MessagesStorage.getInstance(currentAccount).putUsersAndChats(users, new ArrayList<>(), true, false);
-                if (userId == selfId()) {
-                    UserConfig.getInstance(currentAccount).saveConfig(false);
+            if (userId == selfId()) {
+                syncSelfUser(user);
+            }
+            // round2-c：先把图标 document 喂进 fetcher（主线程）再发刷新
+            // 通知，列表/顶栏/资料页收到通知时 set(documentId) 能直接命中。
+            if (docId != 0) {
+                TLRPC.Document iconDocument = getLocalIconDocumentById(docId);
+                if (iconDocument != null) {
+                    ArrayList<TLRPC.Document> iconDocuments = new ArrayList<>();
+                    iconDocuments.add(iconDocument);
+                    AndroidUtilities.runOnUIThread(() ->
+                            AnimatedEmojiDrawable.getDocumentFetcher(currentAccount)
+                                    .processDocuments(iconDocuments));
                 }
+            }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.userEmojiStatusUpdated, user);
             NotificationCenter.getInstance(currentAccount).postNotificationName(
@@ -2508,12 +3274,14 @@ public class LocalMode {
                 deleted.add(docId);
                 JSONObject doc = docs.optJSONObject(String.valueOf(docId));
                 if (doc != null) {
+                    // round2-c：源文件 + 双目录副本一并删（buildIconDocument
+                    // 现带 localPath，getPathToAttach 会指回源文件，不能再用）。
+                    TLRPC.TL_document document = buildIconDocument(docId, doc);
+                    String fileName = FileLoader.getAttachFileName(document);
                     new File(iconDir(), docId + "." + doc.optString("ext", "tgs")).delete();
-                    File cache = FileLoader.getInstance(currentAccount)
-                            .getPathToAttach(buildIconDocument(docId, doc), null, false, true);
-                    if (cache != null) {
-                        cache.delete();
-                    }
+                    new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_DOCUMENT), fileName).delete();
+                    new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_VIDEO), fileName).delete();
+                    new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), fileName).delete();
                     docs.remove(String.valueOf(docId));
                 }
             }
@@ -2811,15 +3579,41 @@ public class LocalMode {
             grid.addView(none);
             java.util.ArrayList<Long> docs = selectedMenu[0] < menuDocs.size()
                     ? menuDocs.get(selectedMenu[0]) : new java.util.ArrayList<>();
-            for (long docId : docs) {
-                View cellView = makeIconCell(activity, docId, cell, docId == currentDocId);
-                cellView.setOnClickListener(v -> {
-                    setUserEmojiStatus(targetUserId, docId);
-                    dialog.dismiss();
-                    if (onDone != null) onDone.run();
-                });
-                grid.addView(cellView);
-            }
+            // round2-c：分批建格。官方图标现 434 个，一次全建等于 434 个
+            // 动画 drawable 同时解码（ScrollView 里全部 attach），低端机
+            // 卡顿/OOM；每批 120 格，点「更多」续建下一批。
+            final int[] shownCount = {0};
+            Runnable[] addBatch = new Runnable[1];
+            addBatch[0] = () -> {
+                int end = Math.min(docs.size(), shownCount[0] + 120);
+                for (int i = shownCount[0]; i < end; i++) {
+                    final long docId = docs.get(i);
+                    View cellView = makeIconCell(activity, docId, cell, docId == currentDocId);
+                    cellView.setOnClickListener(v -> {
+                        setUserEmojiStatus(targetUserId, docId);
+                        dialog.dismiss();
+                        if (onDone != null) onDone.run();
+                    });
+                    grid.addView(cellView);
+                }
+                shownCount[0] = end;
+                if (shownCount[0] < docs.size()) {
+                    TextView more = new TextView(activity);
+                    more.setText("更多");
+                    more.setGravity(Gravity.CENTER);
+                    more.setLayoutParams(new GridLayout.LayoutParams(
+                            GridLayout.spec(GridLayout.UNDEFINED),
+                            GridLayout.spec(GridLayout.UNDEFINED)));
+                    more.getLayoutParams().width = cell;
+                    more.getLayoutParams().height = cell;
+                    more.setOnClickListener(v -> {
+                        grid.removeView(more);
+                        addBatch[0].run();
+                    });
+                    grid.addView(more);
+                }
+            };
+            addBatch[0].run();
         };
         for (int i = 0; i < menuTitles.size(); i++) {
             final int index = i;
@@ -2862,20 +3656,68 @@ public class LocalMode {
         }
         showMenu[0].run();
         dialog.show();
+        // round2-c：种子未播完（首启播种中/旧版毒标记/xizimb2 增量）时
+        // 后台补播，补完自动重开选择器刷新网格；条数没涨（zip 缺失）不
+        // 重开，避免死循环。旧版只在启动时播一次且失败置标记，选择器
+        // 打开时永远只有「无」。
+        if (!iconSeedComplete()) {
+            final int officialBefore = menuDocs.isEmpty() ? 0 : menuDocs.get(0).size();
+            ensureIconSeededAsync(() -> {
+                if (activity.isFinishing() || !dialog.isShowing()) {
+                    return;
+                }
+                int officialAfter = 0;
+                for (int i = 0; i < ICON_SEED_PACK_NAMES.length; i++) {
+                    officialAfter += iconPackDocCount(ICON_SEED_PACK_NAMES[i]);
+                }
+                if (officialAfter > officialBefore) {
+                    dialog.dismiss();
+                    showEmojiStatusPicker(fragment, targetUserId, onDone);
+                }
+            });
+        }
     }
 
     private View makeIconCell(Activity activity, long docId, int size, boolean selected) {
-        final AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable drawable =
-                new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(null, size,
-                        AnimatedEmojiDrawable.CACHE_TYPE_EMOJI_STATUS);
-        drawable.setCurrentAccount(currentAccount);
+        // round2-c 根因修复：旧版 SwapAnimatedEmojiDrawable 的 parentView
+        // 传 null，动画文件异步加载完后 drawable.invalidate() 无处落点，
+        // 格子永不重绘——看起来只有「无」一格、其余全空白。改先建格子
+        // View 再把 drawable 的 parent 绑到它；另加 alt 表情文字兜底层，
+        // 动画未加载/加载失败时格子也可见、可点。
+        FrameLayout frame = new FrameLayout(activity);
+        frame.setLayoutParams(new GridLayout.LayoutParams(
+                GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED)));
+        frame.getLayoutParams().width = size;
+        frame.getLayoutParams().height = size;
+        if (selected) {
+            frame.setBackgroundColor(0x332196F3);
+        }
+        String alt = "";
+        org.json.JSONObject doc = null;
         try {
-            org.json.JSONObject doc = loadIconRegistry().getJSONObject("docs")
+            doc = loadIconRegistry().getJSONObject("docs")
                     .optJSONObject(String.valueOf(docId));
             if (doc != null) {
-                drawable.set(buildIconDocument(docId, doc), false);
+                alt = doc.optString("alt", "");
             }
         } catch (Exception ignored) {
+        }
+        if (alt.length() > 0) {
+            TextView altView = new TextView(activity);
+            altView.setText(alt);
+            altView.setTextSize(24);
+            altView.setGravity(Gravity.CENTER);
+            frame.addView(altView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        final AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable drawable =
+                new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(frame, size,
+                        AnimatedEmojiDrawable.CACHE_TYPE_EMOJI_STATUS);
+        drawable.setCurrentAccount(currentAccount);
+        if (doc != null) {
+            restoreIconCacheFile(docId, doc);
+            drawable.set(buildIconDocument(docId, doc), false);
         }
         View view = new View(activity) {
             @Override
@@ -2885,14 +3727,10 @@ public class LocalMode {
                 drawable.draw(canvas);
             }
         };
-        view.setLayoutParams(new GridLayout.LayoutParams(
-                GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED)));
-        view.getLayoutParams().width = size;
-        view.getLayoutParams().height = size;
-        if (selected) {
-            view.setBackgroundColor(0x332196F3);
-        }
-        view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+        frame.addView(view, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        frame.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
             public void onViewAttachedToWindow(View v) {
                 drawable.attach();
@@ -2903,12 +3741,12 @@ public class LocalMode {
                 drawable.detach();
             }
         });
-        return view;
+        return frame;
     }
 
     // ==================================================================
     // impl3（offline-audit 分片3）：发送/VoIP/文件本地应答收口。
-    // 口径：正 id 落盘 + 调试双勾 / 正常模式 15 秒失败（phase3），
+    // 口径：正 id 落盘 + 调试双勾 / 正常模式 6.5 秒失败（phase3），
     // 永不造负 id 发送中、永不等网络回调。
     // ==================================================================
 
@@ -3132,6 +3970,18 @@ public class LocalMode {
             if (copy.media instanceof TLRPC.TL_messageMediaPoll) {
                 normalizePollMedia((TLRPC.TL_messageMediaPoll) copy.media);
             }
+            // round2-c：转发 document 时 attachPath 失效/为空则按注册表或
+            // 落盘副本恢复，避免转发出去的贴纸/图片空白。
+            if (copy.media instanceof TLRPC.TL_messageMediaDocument
+                    && ((TLRPC.TL_messageMediaDocument) copy.media).document
+                    instanceof TLRPC.TL_document) {
+                TLRPC.TL_document copyDocument = (TLRPC.TL_document)
+                        ((TLRPC.TL_messageMediaDocument) copy.media).document;
+                if (copy.attachPath == null || copy.attachPath.length() == 0
+                        || !new File(copy.attachPath).exists()) {
+                    copy.attachPath = normalizeLocalDocument(copyDocument, copy.attachPath);
+                }
+            }
             putMessageWithAllocatedId(peer, copy, isNormalMode());
         }
     }
@@ -3232,14 +4082,8 @@ public class LocalMode {
             media.spoiler = hasMediaSpoilers;
             message.media = media;
             message.flags |= 0x200;
-            message.attachPath = path != null ? path : "";
-            if (document.id == 0) {
-                document.id = nextLocalDocumentId();
-                document.access_hash = document.id;
-                if (document.file_reference == null) {
-                    document.file_reference = new byte[0];
-                }
-            }
+            // round2-c：编辑换文件与发送同口径归一化落盘。
+            message.attachPath = normalizeLocalDocument(document, path);
         }
         if (messageObject.editingMessage != null) {
             message.message = messageObject.editingMessage.toString();
@@ -3450,7 +4294,7 @@ public class LocalMode {
 
     /**
      * impl3 §2.4：失败/卡住消息重发本地处理。
-     * 正 id 失败条原地重置：调试双勾、正常模式重新 15 秒失败；
+     * 正 id 失败条原地重置：调试双勾、正常模式重新 6.5 秒失败；
      * 负 id 卡住条（旧转发/截图造的）深拷贝转正 id 落盘并删旧行，
      * 冷启动 unsent 重放走同一路，不再卡死。
      */

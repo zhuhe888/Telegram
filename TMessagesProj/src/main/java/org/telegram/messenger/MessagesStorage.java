@@ -2581,7 +2581,7 @@ public class MessagesStorage extends BaseController {
                         if (date != 0) {
                             dialog.last_message_date = date;
                         }
-                        message.send_state = cursor.intValue(7);
+                        message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(7));
                         message.dialog_id = dialog.id;
                         dialogs.messages.add(message);
 
@@ -2670,7 +2670,7 @@ public class MessagesStorage extends BaseController {
                             if (date != 0) {
                                 dialog.last_message_date = date;
                             }
-                            message.send_state = cursor.intValue(4);
+                            message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(4));
                             message.dialog_id = dialog.id;
                             dialogs.messages.add(message);
 
@@ -9382,7 +9382,7 @@ public class MessagesStorage extends BaseController {
                         message.send_state = cursor.intValue(1);
                         message.id = cursor.intValue(2);
                         if (message.id > 0 && message.send_state != 0 && message.send_state != 3) {
-                            // phase3：本地正常模式失败态重启保留；15 秒内杀进程的
+                            // phase3：本地正常模式失败态重启保留；6.5 秒内杀进程的
                             // 发送中(1)直接转失败(2)，不永久卡发送中。
                             message.send_state = getUserConfig().isLocalMode() ? 2 : 0;
                         }
@@ -10144,7 +10144,10 @@ public class MessagesStorage extends BaseController {
                             messageIdsToFix.add(fullMid);
                         }
                         if (message.id > 0 && message.send_state != 0 && message.send_state != 3) {
-                            message.send_state = 0;
+                            // round2-d：本地正 id 发送中(1)/失败(2)重启后统一
+                            // 保留为失败(2)显红叹号，不许洗成已发送(0)变勾；
+                            // 6.5 秒内杀进程的发送中同样转失败，不卡时钟。
+                            message.send_state = getUserConfig().isLocalMode() ? 2 : 0;
                         }
                         if (dialogId == currentUserId) {
                             message.out = true;
@@ -10785,7 +10788,7 @@ public class MessagesStorage extends BaseController {
                         data.reuse();
                         MessageObject.setUnreadFlags(message, cursor.intValue(5));
                         message.id = cursor.intValue(6);
-                        message.send_state = cursor.intValue(7);
+                        message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(7));
                         int date = cursor.intValue(8);
                         if (date != 0) {
                             dialog.last_message_date = date;
@@ -14227,6 +14230,17 @@ public class MessagesStorage extends BaseController {
     }
 
 
+    // round2-d：对话列表预览读回归一化。本地正 id 发送中(1)只可能来自
+    // 6.5 秒窗口内杀进程（定时器已随进程死），读回即转失败(2)，列表
+    // 与气泡同显红叹号，不永久卡时钟；失败(2)/已发送(0)/编辑中(3)原样。
+    private int normalizeLocalLoadedSendState(int mid, int sendState) {
+        if (mid > 0 && sendState == MessageObject.MESSAGE_SEND_STATE_SENDING
+                && getUserConfig().isLocalMode()) {
+            return MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+        }
+        return sendState;
+    }
+
     public void markMessageAsSendError(TLRPC.Message message, int _mode) {
         storageQueue.postRunnable(() -> {
             try {
@@ -15692,7 +15706,7 @@ public class MessagesStorage extends BaseController {
                     data.reuse();
                     MessageObject.setUnreadFlags(message, cursor.intValue(5));
                     message.id = cursor.intValue(6);
-                    message.send_state = cursor.intValue(7);
+                    message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(7));
                     int date = cursor.intValue(8);
                     if (date != 0) {
                         dialog.last_message_date = date;
@@ -15754,7 +15768,7 @@ public class MessagesStorage extends BaseController {
                         data.reuse();
                         MessageObject.setUnreadFlags(message, cursor.intValue(2));
                         message.id = cursor.intValue(3);
-                        message.send_state = cursor.intValue(4);
+                        message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(4));
                         int date = cursor.intValue(5);
                         if (date != 0) {
                             dialog.last_message_date = date;
@@ -17545,7 +17559,7 @@ public class MessagesStorage extends BaseController {
                                 if (date != 0) {
                                     dialog.last_message_date = date;
                                 }
-                                message.send_state = cursor.intValue(7);
+                                message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(7));
                                 message.dialog_id = dialog.id;
                                 dialogs.messages.add(message);
 
@@ -17638,7 +17652,7 @@ public class MessagesStorage extends BaseController {
                                     if (date != 0) {
                                         dialog.last_message_date = date;
                                     }
-                                    message.send_state = cursor.intValue(4);
+                                    message.send_state = normalizeLocalLoadedSendState(message.id, cursor.intValue(4));
                                     message.dialog_id = did;
                                     dialogs.messages.add(message);
 
