@@ -1,0 +1,29 @@
+name: apply-fix-layouthelper
+on:
+  push:
+    branches: [fix-layouthelper]
+    paths: ['.github/workflows/apply-fix-layouthelper.yml']
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix-layouthelper
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          set -euxo pipefail
+          echo "e901d6d70c98e9cc95cfa4c64abf09af  combined.diff" | md5sum -c -
+          git apply --check combined.diff
+          git apply combined.diff
+          rm combined.diff .github/workflows/apply-fix-layouthelper.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "fix: LayoutHelper import package"
+          git push origin HEAD:fix-layouthelper
