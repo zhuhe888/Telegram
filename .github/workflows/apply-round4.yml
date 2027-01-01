@@ -1,0 +1,30 @@
+name: apply-round4
+on:
+  push:
+    branches: [round4]
+    paths: ['.github/workflows/apply-round4.yml']
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: round4
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          set -eux
+          echo "69f31786746dd762e7fee6baf235a8d4  combined.diff" | md5sum -c -
+          wc -c combined.diff
+          git apply --check combined.diff
+          git apply combined.diff
+          git status --porcelain
+          rm combined.diff .github/workflows/apply-round4.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --porcelain
+          git commit -m "round4: apply patch"
+          git push origin HEAD:round4
