@@ -481,7 +481,17 @@ public class MediaDataController extends BaseController {
         for (int i = 0; i < seedSets.size(); i++) {
             TLRPC.TL_messages_stickerSet seedSet = seedSets.get(i);
             boolean emojiSet = seedSet.set.emojis;
-            if (type == TYPE_IMAGE && emojiSet || type != TYPE_IMAGE && !emojiSet) {
+            if (type == TYPE_IMAGE && emojiSet) {
+                continue;
+            }
+            if (type == TYPE_EMOJIPACKS || type == TYPE_EMOJI) {
+                // round3：原生状态图标选择器（SelectAnimatedEmojiDialog）
+                // 只收 set.emojis=true 的包，HotCherry/导入贴纸包 kind
+                // 为 stickers 会被整包滤掉、434 个少 34+。种子包对象
+                // 每次 buildLocalStickerSets 新建，此处把喂给 emoji
+                // 类型的副本标 emojis=true 不影响 TYPE_IMAGE 那份。
+                seedSet.set.emojis = true;
+            } else if (!emojiSet) {
                 continue;
             }
             if (present.contains(seedSet.set.id) || uninstalled.contains(seedSet.set.id)) {
@@ -1793,7 +1803,13 @@ public class MediaDataController extends BaseController {
                     if (inputStickerSet instanceof TLRPC.TL_inputStickerSetID && seedSet.set.id == inputStickerSet.id
                             || inputStickerSet instanceof TLRPC.TL_inputStickerSetShortName && inputStickerSet.short_name != null
                             && seedSet.set.short_name.equalsIgnoreCase(inputStickerSet.short_name)
-                            || inputStickerSet instanceof TLRPC.TL_inputStickerSetAnimatedEmoji && seedSet.set.emojis) {
+                            || inputStickerSet instanceof TLRPC.TL_inputStickerSetAnimatedEmoji && seedSet.set.emojis
+                            || (inputStickerSet instanceof TLRPC.TL_inputStickerSetEmojiDefaultStatuses
+                            || inputStickerSet instanceof TLRPC.TL_inputStickerSetEmojiChannelDefaultStatuses)
+                            && seedSet.set.emojis) {
+                        // round3：默认状态集本地应答。旧版无此分支，
+                        // getStickerSet(EmojiDefaultStatuses) 永远 null，
+                        // 原生选择器 recent 区（含「无」格）整段不建。
                         found = seedSet;
                         break;
                     }

@@ -15,7 +15,6 @@ import android.text.InputType;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -24,8 +23,6 @@ import android.widget.Toast;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.GridLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.TextView;
 
 import org.telegram.messenger.AndroidUtilities;
@@ -34,6 +31,7 @@ import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.messenger.ContactsController;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
@@ -46,7 +44,10 @@ import org.telegram.messenger.support.LongSparseIntArray;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_stars;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.LayoutHelper;
+import org.telegram.ui.SelectAnimatedEmojiDialog;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -1660,6 +1661,11 @@ public class LocalMode {
             }
         }
         editor.commit();
+        // round3：调试开关即时反映到聊天列表标题（关=官方「连接中...」
+        // overlay、开=Telegram），借 didUpdateConnectionState 通知
+        // LaunchActivity 重算 overlay，不用重启。
+        NotificationCenter.getInstance(currentAccount).postNotificationName(
+                NotificationCenter.didUpdateConnectionState);
     }
 
     // ------------------------------------------------------------------
@@ -2347,6 +2353,9 @@ public class LocalMode {
         Button iconButton = new Button(activity);
         iconButton.setText("状态图标");
         layout.addView(iconButton);
+        Button importIconButton = new Button(activity);
+        importIconButton.setText("导入图标包");
+        layout.addView(importIconButton);
         ScrollView scrollView = new ScrollView(activity);
         scrollView.addView(layout);
         AlertDialog dialog = new AlertDialog.Builder(activity)
@@ -2394,6 +2403,10 @@ public class LocalMode {
                     onlineRadioId, recentlyRadioId, minutesRadioId);
             dialog.dismiss();
             showEmojiStatusPicker(fragment, userId, onDone);
+        });
+        importIconButton.setOnClickListener(v -> {
+            dialog.dismiss();
+            showIconImportMenu(fragment, userId, onDone);
         });
         dialog.show();
     }
@@ -3253,7 +3266,8 @@ public class LocalMode {
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.userEmojiStatusUpdated, user);
             NotificationCenter.getInstance(currentAccount).postNotificationName(
-                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_EMOJI_STATUS);
+                    NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_EMOJI_STATUS
+                    | MessagesController.UPDATE_MASK_NAME);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
             return true;
         } catch (Exception e) {
@@ -3499,258 +3513,135 @@ public class LocalMode {
         }
     }
 
-    /** 状态图标选择器：顶部菜单（官方图标/每包/单个文件）+ 6 列网格，首格无图标。 */
+    /**
+     * round3：状态图标选择器换官方原生 SelectAnimatedEmojiDialog
+     * （TYPE_EMOJI_STATUS，顶部标签页按包切换、网格 RecyclerView
+     * 回收分批渲染，434 格不一次全建）。数据源全本地：
+     * MediaDataController.loadStickers(TYPE_EMOJIPACKS) 合并种子包
+     * （AnimatedEmoji/HotCherry/xizimb2/导入包，见
+     * mergeLocalSeedStickerSets），默认状态集与 recent/default
+     * statuses 亦本地应答；选择器监听 stickersDidLoad 自动刷新，
+     * 标签页切换走原生 EmojiTabsStrip。
+     * 旧自制弹窗根因（xizimb2 200 不显示）：官方图标合并成一列
+     * 434 个，xizimb2 按播种顺序排在 AnimatedEmoji+HotCherry
+     * 234 个之后，且网格每批只建 120 格要点两次「更多」才轮到，
+     * 用户滑动看到的全是前段 tgs；webm 格子亦无 alt 兜底外
+     * 的独立标签。原生按包分标签页后 xizimb2 独立一页直达。
+     * 导入入口不在原生界面内，移至 showIconImportMenu
+     * （改资料对话框「导入图标包」钮 + 设置页行）。
+     */
     public void showEmojiStatusPicker(BaseFragment fragment, long targetUserId, Runnable onDone) {
+        showEmojiStatusPickerInternal(fragment, targetUserId, onDone, false);
+    }
+
+    private void showEmojiStatusPickerInternal(BaseFragment fragment, long targetUserId,
+                                               Runnable onDone, boolean seedWaited) {
         Activity activity = fragment != null ? fragment.getParentActivity() : null;
         if (activity == null) {
             return;
         }
-        refreshIconDocuments();
-        float density = activity.getResources().getDisplayMetrics().density;
-        int pad = (int) (16 * density);
-        LinearLayout root = new LinearLayout(activity);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad / 2, pad, 0);
-        LinearLayout menuRow = new LinearLayout(activity);
-        menuRow.setOrientation(LinearLayout.HORIZONTAL);
-        HorizontalScrollView menuScroll = new HorizontalScrollView(activity);
-        menuScroll.addView(menuRow);
-        root.addView(menuScroll);
-        GridLayout grid = new GridLayout(activity);
-        grid.setColumnCount(6);
-        ScrollView gridScroll = new ScrollView(activity);
-        gridScroll.addView(grid);
-        root.addView(gridScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (360 * density)));
-        LinearLayout importRow = new LinearLayout(activity);
-        importRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(importRow);
-        AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle("状态图标")
-                .setView(root)
-                .setNegativeButton("取消", null)
-                .create();
-        // 菜单模型：官方图标合并 official 包，其余每包一菜单。
-        ArrayList<String> menuTitles = new ArrayList<>();
-        ArrayList<ArrayList<Long>> menuDocs = new ArrayList<>();
-        ArrayList<JSONObject> menuPacks = new ArrayList<>();
-        try {
-            JSONArray packs = loadIconRegistry().getJSONArray("packs");
-            ArrayList<Long> officialDocs = new ArrayList<>();
-            for (int i = 0; i < packs.length(); i++) {
-                JSONObject pack = packs.getJSONObject(i);
-                JSONArray ids = pack.getJSONArray("docIds");
-                ArrayList<Long> docs = new ArrayList<>();
-                for (int j = 0; j < ids.length(); j++) {
-                    docs.add(ids.getLong(j));
-                }
-                if (pack.optBoolean("official")) {
-                    officialDocs.addAll(docs);
-                } else {
-                    menuTitles.add(pack.optString("title", pack.optString("name")) + " (" + docs.size() + ")");
-                    menuDocs.add(docs);
-                    menuPacks.add(pack);
-                }
-            }
-            menuTitles.add(0, "官方图标 (" + officialDocs.size() + ")");
-            menuDocs.add(0, officialDocs);
-            menuPacks.add(0, null);
-        } catch (Exception ignored) {
+        if (!seedWaited && !iconSeedComplete()) {
+            // 首启/增量补播未完先等播完再开，避免原生网格只有半包；
+            // 只等一次，zip 缺失播不满也照常打开已有的（防死等）。
+            ensureIconSeededAsync(() ->
+                    showEmojiStatusPickerInternal(fragment, targetUserId, onDone, true));
+            return;
         }
+        refreshIconDocuments();
+        MediaDataController mediaDataController = MediaDataController.getInstance(currentAccount);
+        mediaDataController.loadStickers(MediaDataController.TYPE_EMOJIPACKS, true, false);
+        mediaDataController.getStickerSet(new TLRPC.TL_inputStickerSetEmojiDefaultStatuses(), false);
+        mediaDataController.fetchEmojiStatuses(0, true);
+        mediaDataController.fetchEmojiStatuses(1, true);
         TLRPC.User target = MessagesController.getInstance(currentAccount).getUser(targetUserId);
         long currentDocId = target != null ? getEmojiStatusDocId(target.emoji_status) : 0;
-        Runnable[] showMenu = new Runnable[1];
-        final int[] selectedMenu = {0};
-        showMenu[0] = () -> {
-            grid.removeAllViews();
-            int cell = (int) (48 * density);
-            TextView none = new TextView(activity);
-            none.setText("无");
-            none.setGravity(Gravity.CENTER);
-            none.setLayoutParams(new GridLayout.LayoutParams(
-                    GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED)));
-            none.getLayoutParams().width = cell;
-            none.getLayoutParams().height = cell;
-            none.setOnClickListener(v -> {
-                setUserEmojiStatus(targetUserId, 0);
-                dialog.dismiss();
-                if (onDone != null) onDone.run();
-            });
-            grid.addView(none);
-            java.util.ArrayList<Long> docs = selectedMenu[0] < menuDocs.size()
-                    ? menuDocs.get(selectedMenu[0]) : new java.util.ArrayList<>();
-            // round2-c：分批建格。官方图标现 434 个，一次全建等于 434 个
-            // 动画 drawable 同时解码（ScrollView 里全部 attach），低端机
-            // 卡顿/OOM；每批 120 格，点「更多」续建下一批。
-            final int[] shownCount = {0};
-            Runnable[] addBatch = new Runnable[1];
-            addBatch[0] = () -> {
-                int end = Math.min(docs.size(), shownCount[0] + 120);
-                for (int i = shownCount[0]; i < end; i++) {
-                    final long docId = docs.get(i);
-                    View cellView = makeIconCell(activity, docId, cell, docId == currentDocId);
-                    cellView.setOnClickListener(v -> {
-                        setUserEmojiStatus(targetUserId, docId);
-                        dialog.dismiss();
-                        if (onDone != null) onDone.run();
-                    });
-                    grid.addView(cellView);
-                }
-                shownCount[0] = end;
-                if (shownCount[0] < docs.size()) {
-                    TextView more = new TextView(activity);
-                    more.setText("更多");
-                    more.setGravity(Gravity.CENTER);
-                    more.setLayoutParams(new GridLayout.LayoutParams(
-                            GridLayout.spec(GridLayout.UNDEFINED),
-                            GridLayout.spec(GridLayout.UNDEFINED)));
-                    more.getLayoutParams().width = cell;
-                    more.getLayoutParams().height = cell;
-                    more.setOnClickListener(v -> {
-                        grid.removeView(more);
-                        addBatch[0].run();
-                    });
-                    grid.addView(more);
-                }
-            };
-            addBatch[0].run();
-        };
-        for (int i = 0; i < menuTitles.size(); i++) {
-            final int index = i;
-            Button button = new Button(activity);
-            button.setText(menuTitles.get(i));
-            button.setOnClickListener(v -> {
-                selectedMenu[0] = index;
-                showMenu[0].run();
-            });
-            JSONObject pack = menuPacks.get(i);
-            if (pack != null) {
-                button.setOnLongClickListener(v -> {
-                    new AlertDialog.Builder(activity)
-                            .setTitle("删除图标包")
-                            .setMessage("该包全部图标将被删除，正在使用这些图标的人会同时失去图标。")
-                            .setPositiveButton("删除", (d, w) -> {
-                                deleteIconPack(pack);
-                                dialog.dismiss();
-                                showEmojiStatusPicker(fragment, targetUserId, onDone);
-                            })
-                            .setNegativeButton("取消", null)
-                            .show();
-                    return true;
-                });
+        final SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow[] popup =
+                new SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow[1];
+        SelectAnimatedEmojiDialog picker = new SelectAnimatedEmojiDialog(fragment, activity, true, null,
+                SelectAnimatedEmojiDialog.TYPE_EMOJI_STATUS, true, fragment.getResourceProvider(), 16) {
+            @Override
+            protected boolean willApplyEmoji(View view, Long documentId, TLRPC.Document document,
+                                             TL_stars.TL_starGiftUnique gift, Integer until) {
+                return gift == null;
             }
-            menuRow.addView(button);
+
+            @Override
+            protected void onEmojiSelected(View view, Long documentId, TLRPC.Document document,
+                                           TL_stars.TL_starGiftUnique gift, Integer until) {
+                setUserEmojiStatus(targetUserId, documentId != null ? documentId : 0);
+                if (popup[0] != null) {
+                    popup[0].dismiss();
+                }
+                if (onDone != null) {
+                    onDone.run();
+                }
+            }
+        };
+        picker.setSelected(currentDocId != 0 ? currentDocId : null);
+        popup[0] = new SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow(
+                picker, LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT);
+        View anchor = fragment.getFragmentView();
+        if (anchor == null) {
+            anchor = activity.getWindow().getDecorView();
         }
+        popup[0].showAtLocation(anchor, Gravity.CENTER, 0, 0);
+        popup[0].dimBehind();
+    }
+
+    /**
+     * round3：图标导入/管理菜单（原自制选择器内的导入三钮与长按
+     * 删包，迁出原生选择器后在此保留，功能不丢）。导入完成自动
+     * 重开原生选择器；删包仅非官方包。
+     */
+    public void showIconImportMenu(BaseFragment fragment, long targetUserId, Runnable onDone) {
+        Activity activity = fragment != null ? fragment.getParentActivity() : null;
+        if (activity == null) {
+            return;
+        }
+        ArrayList<String> labels = new ArrayList<>();
+        ArrayList<Runnable> actions = new ArrayList<>();
         String[] importLabels = {"导入压缩包", "导入文件夹", "导入单文件"};
         int[] importTypes = {0, 2, 1};
         for (int i = 0; i < importLabels.length; i++) {
             final int type = importTypes[i];
-            Button button = new Button(activity);
-            button.setText(importLabels[i]);
-            button.setOnClickListener(v -> {
-                dialog.dismiss();
-                startIconImport(fragment, type, targetUserId,
-                        () -> showEmojiStatusPicker(fragment, targetUserId, onDone));
-            });
-            importRow.addView(button);
+            labels.add(importLabels[i]);
+            actions.add(() -> startIconImport(fragment, type, targetUserId, () -> {
+                MediaDataController.getInstance(currentAccount)
+                        .loadStickers(MediaDataController.TYPE_EMOJIPACKS, true, false);
+                showEmojiStatusPicker(fragment, targetUserId, onDone);
+            }));
         }
-        showMenu[0].run();
-        dialog.show();
-        // round2-c：种子未播完（首启播种中/旧版毒标记/xizimb2 增量）时
-        // 后台补播，补完自动重开选择器刷新网格；条数没涨（zip 缺失）不
-        // 重开，避免死循环。旧版只在启动时播一次且失败置标记，选择器
-        // 打开时永远只有「无」。
-        if (!iconSeedComplete()) {
-            final int officialBefore = menuDocs.isEmpty() ? 0 : menuDocs.get(0).size();
-            ensureIconSeededAsync(() -> {
-                if (activity.isFinishing() || !dialog.isShowing()) {
-                    return;
-                }
-                int officialAfter = 0;
-                for (int i = 0; i < ICON_SEED_PACK_NAMES.length; i++) {
-                    officialAfter += iconPackDocCount(ICON_SEED_PACK_NAMES[i]);
-                }
-                if (officialAfter > officialBefore) {
-                    dialog.dismiss();
-                    showEmojiStatusPicker(fragment, targetUserId, onDone);
-                }
-            });
-        }
-    }
-
-    private View makeIconCell(Activity activity, long docId, int size, boolean selected) {
-        // round2-c 根因修复：旧版 SwapAnimatedEmojiDrawable 的 parentView
-        // 传 null，动画文件异步加载完后 drawable.invalidate() 无处落点，
-        // 格子永不重绘——看起来只有「无」一格、其余全空白。改先建格子
-        // View 再把 drawable 的 parent 绑到它；另加 alt 表情文字兜底层，
-        // 动画未加载/加载失败时格子也可见、可点。
-        FrameLayout frame = new FrameLayout(activity);
-        frame.setLayoutParams(new GridLayout.LayoutParams(
-                GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED)));
-        frame.getLayoutParams().width = size;
-        frame.getLayoutParams().height = size;
-        if (selected) {
-            frame.setBackgroundColor(0x332196F3);
-        }
-        String alt = "";
-        org.json.JSONObject doc = null;
         try {
-            doc = loadIconRegistry().getJSONObject("docs")
-                    .optJSONObject(String.valueOf(docId));
-            if (doc != null) {
-                alt = doc.optString("alt", "");
+            JSONArray packs = loadIconRegistry().getJSONArray("packs");
+            for (int i = 0; i < packs.length(); i++) {
+                final JSONObject pack = packs.getJSONObject(i);
+                if (pack.optBoolean("official")) {
+                    continue;
+                }
+                labels.add("删除图标包：" + pack.optString("title", pack.optString("name")));
+                actions.add(() -> new AlertDialog.Builder(activity)
+                        .setTitle("删除图标包")
+                        .setMessage("该包全部图标将被删除，正在使用这些图标的人会同时失去图标。")
+                        .setPositiveButton("删除", (d, w) -> {
+                            deleteIconPack(pack);
+                            MediaDataController.getInstance(currentAccount)
+                                    .loadStickers(MediaDataController.TYPE_EMOJIPACKS, true, false);
+                            if (onDone != null) {
+                                onDone.run();
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show());
             }
         } catch (Exception ignored) {
         }
-        if (alt.length() > 0) {
-            TextView altView = new TextView(activity);
-            altView.setText(alt);
-            altView.setTextSize(24);
-            altView.setGravity(Gravity.CENTER);
-            frame.addView(altView, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT));
-        }
-        final AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable drawable =
-                new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(frame, size,
-                        AnimatedEmojiDrawable.CACHE_TYPE_EMOJI_STATUS);
-        drawable.setCurrentAccount(currentAccount);
-        if (doc != null) {
-            restoreIconCacheFile(docId, doc);
-            drawable.set(buildIconDocument(docId, doc), false);
-        }
-        View view = new View(activity) {
-            @Override
-            protected void onDraw(android.graphics.Canvas canvas) {
-                super.onDraw(canvas);
-                drawable.setBounds(0, 0, getWidth(), getHeight());
-                drawable.draw(canvas);
-            }
-        };
-        frame.addView(view, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        frame.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override
-            public void onViewAttachedToWindow(View v) {
-                drawable.attach();
-            }
-
-            @Override
-            public void onViewDetachedFromWindow(View v) {
-                drawable.detach();
-            }
-        });
-        return frame;
+        new AlertDialog.Builder(activity)
+                .setTitle("导入图标包")
+                .setItems(labels.toArray(new CharSequence[0]),
+                        (d, which) -> actions.get(which).run())
+                .setNegativeButton("取消", null)
+                .show();
     }
-
-    // ==================================================================
-    // impl3（offline-audit 分片3）：发送/VoIP/文件本地应答收口。
-    // 口径：正 id 落盘 + 调试双勾 / 正常模式 6.5 秒失败（phase3），
-    // 永不造负 id 发送中、永不等网络回调。
-    // ==================================================================
-
-    /** 无 dialog 上下文的本地不可用提示：正常模式封禁框，调试模式 Toast。 */
     public void showLocalUnavailable(Activity activity) {
         if (activity == null || activity.isFinishing()) {
             return;
