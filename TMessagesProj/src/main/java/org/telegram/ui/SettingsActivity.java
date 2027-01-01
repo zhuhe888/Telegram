@@ -895,6 +895,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 if (localMode.isDebugEnabled()) {
                     items.add(SettingCell.Factory.of(9902, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, R.drawable.settings_account, "更改我的资料"));
                     items.add(SettingCell.Factory.of(9903, IconBackgroundColors.BLUE.top, IconBackgroundColors.BLUE.bottom, R.drawable.settings_account, "状态图标"));
+                    items.add(SettingCell.Factory.of(9904, IconBackgroundColors.BLUE.top, IconBackgroundColors.BLUE.bottom, R.drawable.settings_account, "导入图标包"));
                 }
             }
         }
@@ -996,6 +997,14 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 if (listView != null && listView.adapter != null) {
                     listView.adapter.update(true);
                 }
+                return;
+            }
+            if (item.id == 9904) {
+                localMode.showIconImportMenu(this, localMode.selfId(), () -> {
+                    if (listView != null && listView.adapter != null) {
+                        listView.adapter.update(true);
+                    }
+                });
                 return;
             }
             if (item.id == 9903) {

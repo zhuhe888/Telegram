@@ -3411,6 +3411,15 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                     long dialogBotVerificationIcon = 0;
                     if (user != null) {
                         user = MessagesController.getInstance(currentAccount).getUser(user.id);
+                        // round3：drawPremium 只在全量 bind 时算，旧版
+                        // 此处只换 drawable 不更新标志——联系人原来没
+                        // 图标/非会员时 drawPremium=false，设完图标
+                        // onDraw 整段跳过，必须重启重绑才显示。
+                        drawPremium = user != null
+                                && MessagesController.getInstance(currentAccount).isPremiumUser(user)
+                                && UserConfig.getInstance(currentAccount).clientUserId != user.id
+                                && user.id != 0;
+                        requestLayout = true;
                         if (user != null && DialogObject.getEmojiStatusDocumentId(user.emoji_status) != 0) {
                             nameLayoutEllipsizeByGradient = true;
                             emojiStatus.set(DialogObject.getEmojiStatusDocumentId(user.emoji_status), animated);
@@ -3425,6 +3434,9 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                     }
                     if (chat != null) {
                         chat = MessagesController.getInstance(currentAccount).getChat(chat.id);
+                        drawPremium = chat != null
+                                && DialogObject.getEmojiStatusDocumentId(chat.emoji_status) != 0;
+                        requestLayout = true;
                         if (chat != null && DialogObject.getEmojiStatusDocumentId(chat.emoji_status) != 0)  {
                             nameLayoutEllipsizeByGradient = true;
                             emojiStatus.set(DialogObject.getEmojiStatusDocumentId(chat.emoji_status), animated);

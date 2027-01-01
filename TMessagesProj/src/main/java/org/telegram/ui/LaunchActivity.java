@@ -7492,7 +7492,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             }
         } else if (id == NotificationCenter.didUpdateConnectionState) {
             int state = ConnectionsManager.getInstance(account).getConnectionState();
-            if (currentConnectionState != state) {
+            // round3：本地模式调试开关切换也借此通知（连接状态本身
+            // 没变），本地账号无条件重算标题 overlay 即时生效。
+            if (currentConnectionState != state
+                    || UserConfig.getInstance(account).isLocalMode()) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("switch to state " + state);
                 }
@@ -8531,7 +8534,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         int titleId = 0;
         Runnable action = null;
         currentConnectionState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
-        if (currentConnectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
+        if (UserConfig.getInstance(currentAccount).isLocalMode()
+                && !org.telegram.messenger.local.LocalMode.isDebugEnabled(currentAccount)) {
+            // round3：正常模式（调试关）聊天列表顶部显示官方原生
+            // 「连接中...」overlay（R.string.Connecting，与真断网
+            // 同一渲染链）；调试开走下方原逻辑，本地连接状态为
+            // 已连接、无 overlay，标题恢复 Telegram。
+            title = "Connecting";
+            titleId = R.string.Connecting;
+        } else if (currentConnectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
             title = "WaitingForNetwork";
             titleId = R.string.WaitingForNetwork;
         } else if (currentConnectionState == ConnectionsManager.ConnectionStateUpdating) {
