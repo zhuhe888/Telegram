@@ -9,7 +9,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.ImageDecoder;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.media.MediaMetadataRetriever;
+import android.os.Build;
 import android.net.Uri;
 import android.text.InputType;
 import android.widget.Button;
@@ -1989,29 +1993,97 @@ public class LocalMode {
     // 本地加载、不走下载。故把选图缩放后写进 small/big 两个路径，
     // 再把 photo 对象挂到 user/chat 上落盘即可全线渲染。
     // ------------------------------------------------------------------
-        private boolean writeAvatarBitmap(Uri uri, File... files) {
-        InputStream in = null;
+    // round5：头像选图多格式解码。旧版 BitmapFactory 双开流：
+    // HEIC/HEIF、部分 WebP 动图、云相册一次性 Uri 授权都会解码
+    // 失败或二次 openInputStream 拿不到流，表现为头像设置不上
+    // （联系人/自己/本地助手/群四处同病）。新版：流只读一次进
+    // 内存字节，BitmapFactory（jpg/png/webp/gif/bmp）先解，
+    // 失败再 ImageDecoder（API 28+，含 HEIC/HEIF/动图首帧），
+    // EXIF 方向纠正，透明底压白再写 JPEG。
+    private Bitmap decodeAvatarBytes(byte[] bytes) {
         try {
-            Context context = ApplicationLoader.applicationContext;
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
-            in = context.getContentResolver().openInputStream(uri);
-            BitmapFactory.decodeStream(in, null, bounds);
-            in.close();
-            in = null;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
             int sample = 1;
             while (bounds.outWidth / (sample * 2) >= 800 && bounds.outHeight / (sample * 2) >= 800) {
                 sample *= 2;
             }
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = sample;
-            in = context.getContentResolver().openInputStream(uri);
-            Bitmap bitmap = BitmapFactory.decodeStream(in, null, options);
+            Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+            if (bitmap != null) {
+                return bitmap;
+            }
+        } catch (Exception ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                ImageDecoder.Source source = ImageDecoder.createSource(
+                        java.nio.ByteBuffer.wrap(bytes));
+                return ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    int w = info.getSize().getWidth();
+                    int h = info.getSize().getHeight();
+                    int maxSide = Math.max(w, h);
+                    if (maxSide > 800) {
+                        float scale = 800f / maxSide;
+                        decoder.setTargetSize(Math.max(1, Math.round(w * scale)),
+                                Math.max(1, Math.round(h * scale)));
+                    }
+                });
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private Bitmap applyExifRotation(byte[] bytes, Bitmap bitmap) {
+        try {
+            ExifInterface exif = new ExifInterface(new java.io.ByteArrayInputStream(bytes));
+            int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL);
+            Matrix matrix = new Matrix();
+            switch (orientation) {
+                case ExifInterface.ORIENTATION_ROTATE_90:
+                    matrix.postRotate(90);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_180:
+                    matrix.postRotate(180);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_270:
+                    matrix.postRotate(270);
+                    break;
+                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                    matrix.postScale(-1, 1);
+                    break;
+                case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                    matrix.postScale(1, -1);
+                    break;
+                default:
+                    return bitmap;
+            }
+            return Bitmap.createBitmap(bitmap, 0, 0,
+                    bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+        } catch (Exception ignored) {
+            return bitmap;
+        }
+    }
+
+    private boolean writeAvatarBitmap(Uri uri, File... files) {
+        try {
+            Context context = ApplicationLoader.applicationContext;
+            InputStream in = context.getContentResolver().openInputStream(uri);
+            if (in == null) {
+                return false;
+            }
+            byte[] bytes = readAllBytes(in);
             in.close();
-            in = null;
+            Bitmap bitmap = decodeAvatarBytes(bytes);
             if (bitmap == null) {
                 return false;
             }
+            bitmap = applyExifRotation(bytes, bitmap);
             int maxSide = Math.max(bitmap.getWidth(), bitmap.getHeight());
             if (maxSide > 800) {
                 float scale = 800f / maxSide;
@@ -2019,7 +2091,15 @@ public class LocalMode {
                         Math.max(1, Math.round(bitmap.getWidth() * scale)),
                         Math.max(1, Math.round(bitmap.getHeight() * scale)), true);
             }
-                for (File file : files) {
+            if (bitmap.hasAlpha()) {
+                Bitmap flat = Bitmap.createBitmap(bitmap.getWidth(), bitmap.getHeight(),
+                        Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas canvas = new android.graphics.Canvas(flat);
+                canvas.drawColor(android.graphics.Color.WHITE);
+                canvas.drawBitmap(bitmap, 0, 0, null);
+                bitmap = flat;
+            }
+            for (File file : files) {
                 if (file == null) {
                     continue;
                 }
@@ -2035,13 +2115,6 @@ public class LocalMode {
             return true;
         } catch (Exception e) {
             return false;
-        } finally {
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (Exception ignored) {
-                }
-            }
         }
     }
 
@@ -2094,6 +2167,8 @@ public class LocalMode {
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            postDelayedInterfaceRefresh(MessagesController.UPDATE_MASK_AVATAR
+                    | MessagesController.UPDATE_MASK_NAME, null);
             return true;
         } catch (Exception e) {
             return false;
@@ -2129,6 +2204,8 @@ public class LocalMode {
             NotificationCenter.getInstance(currentAccount).postNotificationName(
                     NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_CHAT_AVATAR);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            postDelayedInterfaceRefresh(MessagesController.UPDATE_MASK_CHAT_AVATAR
+                    | MessagesController.UPDATE_MASK_CHAT_NAME, null);
             return true;
         } catch (Exception e) {
             return false;
@@ -2276,6 +2353,11 @@ public class LocalMode {
         pendingAvatarDone = onDone;
         Intent intent = new Intent(Intent.ACTION_PICK);
         intent.setType("image/*");
+        // round5：部分相册对 image/* 过滤掉 HEIC/HEIF/WebP，
+        // 显式列全格式让它们能被选到，解码侧已全接。
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "image/jpeg", "image/png", "image/webp", "image/gif",
+                "image/heic", "image/heif", "image/bmp", "image/x-ms-bmp"});
         fragment.startActivityForResult(intent, REQUEST_LOCAL_AVATAR);
     }
 
@@ -2302,7 +2384,9 @@ public class LocalMode {
             }
             Context context = ApplicationLoader.applicationContext;
             if (context != null && type != 2) {
-                Toast.makeText(context, ok ? "头像已更新" : "头像更新失败", Toast.LENGTH_SHORT).show();
+                Toast.makeText(context, ok ? "头像已更新"
+                        : "头像更新失败：图片读不出或格式不支持，换一张 JPG/PNG 试试",
+                        Toast.LENGTH_LONG).show();
             }
         }
         if (onDone != null) {
@@ -2329,6 +2413,131 @@ public class LocalMode {
         return edit;
     }
 
+    // ------------------------------------------------------------------
+    // round5：手机号区号两段输入（新建/改联系人/改自己三处共用）。
+    // 存库仍是纯数字全号（区号+号码，如 8613800000000），原生
+    // PhoneFormat 按区号自动排版显示（+66 46-564-646 式）；
+    // 表单拆「区号（+86/+1）+ 号码」两格，老数据无区号时整串
+    // 落号码格、区号留空，不崩不丢。
+    // ------------------------------------------------------------------
+    private static final String[] KNOWN_CALLING_CODES = {
+            "852", "853", "855", "856", "880", "886", "971", "972", "974", "998",
+            "380", "375", "420", "421", "353", "358", "372", "371", "370",
+            "86", "81", "82", "84", "91", "92", "93", "94", "95", "98",
+            "60", "61", "62", "63", "64", "65", "66", "90", "44", "49", "33",
+            "34", "39", "41", "43", "45", "46", "47", "48", "55", "52", "54",
+            "56", "57", "51", "27", "20", "234", "254", "7", "1"};
+
+    public static String[] splitPhone(String phone) {
+        String digits = phone == null ? "" : phone.replaceAll("[^0-9]", "");
+        if (digits.length() == 0) {
+            return new String[]{"", ""};
+        }
+        for (String code : KNOWN_CALLING_CODES) {
+            if (digits.startsWith(code) && digits.length() > code.length() + 4) {
+                return new String[]{"+" + code, digits.substring(code.length())};
+            }
+        }
+        return new String[]{"", digits};
+    }
+
+    public static String combinePhone(String code, String number) {
+        String numberDigits = number == null ? "" : number.replaceAll("[^0-9]", "");
+        if (numberDigits.length() == 0) {
+            return "";
+        }
+        String codeDigits = code == null ? "" : code.replaceAll("[^0-9]", "");
+        return codeDigits + numberDigits;
+    }
+
+    private EditText[] addPhoneFields(Activity activity, LinearLayout layout, String existingPhone) {
+        String[] parts = splitPhone(existingPhone);
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        EditText codeEdit = new EditText(activity);
+        codeEdit.setHint("区号 +86");
+        codeEdit.setText(parts[0]);
+        codeEdit.setInputType(InputType.TYPE_CLASS_PHONE);
+        float density = activity.getResources().getDisplayMetrics().density;
+        row.addView(codeEdit, new LinearLayout.LayoutParams(
+                (int) (96 * density), LinearLayout.LayoutParams.WRAP_CONTENT));
+        EditText numberEdit = new EditText(activity);
+        numberEdit.setHint("手机号（可空）");
+        numberEdit.setText(parts[1]);
+        numberEdit.setInputType(InputType.TYPE_CLASS_PHONE);
+        row.addView(numberEdit, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        layout.addView(row);
+        return new EditText[]{codeEdit, numberEdit};
+    }
+
+    private String readPhone(EditText[] phoneFields) {
+        return combinePhone(phoneFields[0].getText().toString(),
+                phoneFields[1].getText().toString());
+    }
+
+    // round5：在线状态单选控件（改资料/新建联系人共用）。
+    // user 非空按其 status 预填；user 为空（新建）默认在线。
+    private static class StatusSelection {
+        RadioGroup group;
+        EditText minutes;
+        int onlineId;
+        int recentlyId;
+        int minutesId;
+    }
+
+    private StatusSelection addStatusSelection(Activity activity, LinearLayout layout,
+                                               TLRPC.User user) {
+        StatusSelection selection = new StatusSelection();
+        TextView statusLabel = new TextView(activity);
+        statusLabel.setText("在线状态");
+        layout.addView(statusLabel);
+        RadioGroup statusGroup = new RadioGroup(activity);
+        statusGroup.setOrientation(LinearLayout.VERTICAL);
+        RadioButton onlineRadio = new RadioButton(activity);
+        onlineRadio.setId(View.generateViewId());
+        onlineRadio.setText(LocaleController.getString("Online", R.string.Online));
+        statusGroup.addView(onlineRadio);
+        RadioButton recentlyRadio = new RadioButton(activity);
+        recentlyRadio.setId(View.generateViewId());
+        recentlyRadio.setText(LocaleController.getString("Lately", R.string.Lately));
+        statusGroup.addView(recentlyRadio);
+        RadioButton minutesRadio = new RadioButton(activity);
+        minutesRadio.setId(View.generateViewId());
+        minutesRadio.setText("离线（多少分钟前上线）");
+        statusGroup.addView(minutesRadio);
+        layout.addView(statusGroup);
+        selection.group = statusGroup;
+        selection.onlineId = onlineRadio.getId();
+        selection.recentlyId = recentlyRadio.getId();
+        selection.minutesId = minutesRadio.getId();
+        int statusNow = nowSec();
+        String minutesPrefill = "";
+        if (user == null) {
+            statusGroup.check(selection.onlineId);
+        } else if (user.status != null && user.status.expires > statusNow) {
+            statusGroup.check(selection.onlineId);
+        } else if (user.status instanceof TLRPC.TL_userStatusRecently
+                || (user.status != null && (user.status.expires == -100 || user.status.expires == -1000))) {
+            statusGroup.check(selection.recentlyId);
+        } else if (user.status != null && user.status.expires > 0) {
+            statusGroup.check(selection.minutesId);
+            minutesPrefill = String.valueOf(Math.max(1, (statusNow - user.status.expires + 30) / 60));
+        }
+        selection.minutes = addEditField(activity, layout,
+                "分钟数，如 5=5 分钟前、120=2 小时前",
+                minutesPrefill, InputType.TYPE_CLASS_NUMBER);
+        selection.minutes.setEnabled(statusGroup.getCheckedRadioButtonId() == selection.minutesId);
+        statusGroup.setOnCheckedChangeListener((group, checkedId) ->
+                selection.minutes.setEnabled(checkedId == selection.minutesId));
+        return selection;
+    }
+
+    private boolean applyStatusSelection(long userId, StatusSelection selection) {
+        return applyOnlineStatusSelection(userId, selection.group, selection.minutes,
+                selection.onlineId, selection.recentlyId, selection.minutesId);
+    }
+
         /**
          * fix-phase2bugs：共用本地新建联系人表单。原生 NewContactBottomSheet
          * 保存走网络 importContacts，本地总闸丢弃后名字/联系人都不落盘；
@@ -2338,38 +2547,90 @@ public class LocalMode {
             if (fragment == null || fragment.getParentActivity() == null) {
                 return;
             }
-            android.app.Activity activity = fragment.getParentActivity();
+            Activity activity = fragment.getParentActivity();
             LinearLayout layout = new LinearLayout(activity);
             layout.setOrientation(LinearLayout.VERTICAL);
             int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);
             layout.setPadding(pad, pad / 2, pad, 0);
             EditText nameEdit = addEditField(activity, layout, "名字", "", 0);
             EditText usernameEdit = addEditField(activity, layout, "用户名（飞机号，可空）", "", 0);
-            EditText phoneEdit = addEditField(activity, layout, "手机号（可空）",
-                    presetPhone == null ? "" : presetPhone, InputType.TYPE_CLASS_PHONE);
-            new AlertDialog.Builder(fragment.getParentActivity())
+            EditText[] phoneFields = addPhoneFields(activity, layout, presetPhone);
+            CheckBox premiumCheck = new CheckBox(activity);
+            premiumCheck.setText("会员（Premium 星标）");
+            layout.addView(premiumCheck);
+            // round5：新建当场设在线状态与会员图标，不用建完再改。
+            StatusSelection statusSelection = addStatusSelection(activity, layout, null);
+            Button avatarButton = new Button(activity);
+            avatarButton.setText("选择头像（可空）");
+            layout.addView(avatarButton);
+            Button iconButton = new Button(activity);
+            iconButton.setText("会员图标（可空）");
+            layout.addView(iconButton);
+            ScrollView scrollView = new ScrollView(activity);
+            scrollView.addView(layout);
+            final Uri[] avatarUri = new Uri[1];
+            final long[] iconDocId = new long[1];
+            AlertDialog dialog = new AlertDialog.Builder(activity)
                     .setTitle("新建联系人")
-                    .setView(layout)
-                    .setPositiveButton("保存", (dialog, which) -> {
+                    .setView(scrollView)
+                    .setPositiveButton("添加", (d, which) -> {
                         String name = nameEdit.getText().toString().trim();
                         if (name.length() == 0) {
-                            Toast.makeText(fragment.getParentActivity(), "名字不能为空", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(activity, "名字不能为空", Toast.LENGTH_SHORT).show();
                             return;
                         }
                         long userId = addLocalContact(name,
-                                usernameEdit.getText().toString(),
-                                phoneEdit.getText().toString());
+                                premiumCheck.isChecked() || iconDocId[0] != 0, iconDocId[0]);
                         if (userId == 0) {
-                            Toast.makeText(fragment.getParentActivity(), "新建联系人失败", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(activity, "新建联系人失败", Toast.LENGTH_SHORT).show();
                             return;
                         }
-                        Toast.makeText(fragment.getParentActivity(), "已添加联系人：" + name, Toast.LENGTH_SHORT).show();
+                        updateUserProfile(userId, name, null,
+                                usernameEdit.getText().toString(), readPhone(phoneFields), null);
+                        boolean statusOk = applyStatusSelection(userId, statusSelection);
+                        if (avatarUri[0] != null) {
+                            setUserAvatarFromUri(userId, avatarUri[0]);
+                        }
+                        if (iconDocId[0] != 0) {
+                            // 走一遍设图标通知链，列表立刻显示新图标。
+                            setUserEmojiStatus(userId, iconDocId[0]);
+                        }
+                        Toast.makeText(activity, statusOk ? "已添加联系人：" + name
+                                : "已添加联系人：" + name + "，分钟数无效，在线状态未更改",
+                                Toast.LENGTH_SHORT).show();
                         if (onDone != null) {
                             onDone.run();
                         }
                     })
                     .setNegativeButton("取消", null)
-                    .show();
+                    .create();
+            avatarButton.setOnClickListener(v -> {
+                dialog.hide();
+                startAvatarPick(fragment, 2, 0, uri -> {
+                    avatarUri[0] = uri;
+                    avatarButton.setText("头像已选（点此重选）");
+                }, () -> {
+                    if (!dialog.isShowing()) {
+                        dialog.show();
+                    }
+                });
+            });
+            iconButton.setOnClickListener(v -> {
+                dialog.hide();
+                showEmojiStatusPickerForResult(fragment, iconDocId[0], docId -> {
+                    iconDocId[0] = docId;
+                    if (docId != 0) {
+                        premiumCheck.setChecked(true);
+                        iconButton.setText("会员图标已选（点此重选）");
+                    } else {
+                        iconButton.setText("会员图标（可空）");
+                    }
+                    if (!dialog.isShowing()) {
+                        dialog.show();
+                    }
+                });
+            });
+            dialog.show();
         }
 
         /** 改用户资料（自己/对方）：昵称、用户名、手机号、会员、在线状态、头像。 */
@@ -2398,55 +2659,13 @@ public class LocalMode {
         EditText firstNameEdit = addEditField(activity, layout, "昵称", user.first_name, 0);
         EditText lastNameEdit = addEditField(activity, layout, "姓氏（可空）", user.last_name, 0);
         EditText usernameEdit = addEditField(activity, layout, "用户名（可空）", user.username, 0);
-        EditText phoneEdit = addEditField(activity, layout, "手机号（可空）", user.phone, InputType.TYPE_CLASS_PHONE);
+        EditText[] phoneFields = addPhoneFields(activity, layout, user.phone);
         CheckBox premiumCheck = new CheckBox(activity);
         premiumCheck.setText("会员（Premium 星标）");
         premiumCheck.setChecked(user.premium);
         layout.addView(premiumCheck);
-        // round2-b：在线状态单选。在线/最近曾上线直接用原生字符串
-        // （与 formatUserStatus 同串同 key，中文包即「在线」/
-        // 「最近曾上线」）；分钟数无原生串，标签与表单其余项一致
-        // 用硬中文，保存后顶栏/资料页显示「最近上线于 时刻」。
-        TextView statusLabel = new TextView(activity);
-        statusLabel.setText("在线状态");
-        layout.addView(statusLabel);
-        RadioGroup statusGroup = new RadioGroup(activity);
-        statusGroup.setOrientation(LinearLayout.VERTICAL);
-        RadioButton onlineRadio = new RadioButton(activity);
-        onlineRadio.setId(View.generateViewId());
-        onlineRadio.setText(LocaleController.getString("Online", R.string.Online));
-        statusGroup.addView(onlineRadio);
-        RadioButton recentlyRadio = new RadioButton(activity);
-        recentlyRadio.setId(View.generateViewId());
-        recentlyRadio.setText(LocaleController.getString("Lately", R.string.Lately));
-        statusGroup.addView(recentlyRadio);
-        RadioButton minutesRadio = new RadioButton(activity);
-        minutesRadio.setId(View.generateViewId());
-        minutesRadio.setText("离线（多少分钟前上线）");
-        statusGroup.addView(minutesRadio);
-        layout.addView(statusGroup);
-        final int onlineRadioId = onlineRadio.getId();
-        final int recentlyRadioId = recentlyRadio.getId();
-        final int minutesRadioId = minutesRadio.getId();
-        // 按当前 user.status 预填：expires>now 在线；Recently 或
-        // expires=-100/-1000 最近曾上线；Offline 且 expires>0 分钟数
-        // 反推；其余（一周内/一月内/隐藏/空）不预选，保存不改状态。
-        int statusNow = nowSec();
-        String minutesPrefill = "";
-        if (user.status != null && user.status.expires > statusNow) {
-            statusGroup.check(onlineRadioId);
-        } else if (user.status instanceof TLRPC.TL_userStatusRecently
-                || (user.status != null && (user.status.expires == -100 || user.status.expires == -1000))) {
-            statusGroup.check(recentlyRadioId);
-        } else if (user.status != null && user.status.expires > 0) {
-            statusGroup.check(minutesRadioId);
-            minutesPrefill = String.valueOf(Math.max(1, (statusNow - user.status.expires + 30) / 60));
-        }
-        EditText minutesEdit = addEditField(activity, layout, "分钟数，如 5=5 分钟前、120=2 小时前",
-                minutesPrefill, InputType.TYPE_CLASS_NUMBER);
-        minutesEdit.setEnabled(statusGroup.getCheckedRadioButtonId() == minutesRadioId);
-        statusGroup.setOnCheckedChangeListener((group, checkedId) ->
-                minutesEdit.setEnabled(checkedId == minutesRadioId));
+        // round2-b/round5：在线状态单选（共用控件，预填当前状态）。
+        StatusSelection statusSelection = addStatusSelection(activity, layout, user);
         Button avatarButton = new Button(activity);
         avatarButton.setText("更换头像");
         layout.addView(avatarButton);
@@ -2466,10 +2685,9 @@ public class LocalMode {
                             firstNameEdit.getText().toString(),
                             lastNameEdit.getText().toString(),
                             usernameEdit.getText().toString(),
-                            phoneEdit.getText().toString(),
+                            readPhone(phoneFields),
                             premiumCheck.isChecked());
-                    boolean statusOk = applyOnlineStatusSelection(userId, statusGroup, minutesEdit,
-                            onlineRadioId, recentlyRadioId, minutesRadioId);
+                    boolean statusOk = applyStatusSelection(userId, statusSelection);
                     Toast.makeText(activity, !ok ? "保存失败"
                             : (statusOk ? "资料已更新" : "资料已更新，分钟数无效，在线状态未更改"),
                             Toast.LENGTH_SHORT).show();
@@ -2485,10 +2703,9 @@ public class LocalMode {
                     firstNameEdit.getText().toString(),
                     lastNameEdit.getText().toString(),
                     usernameEdit.getText().toString(),
-                    phoneEdit.getText().toString(),
+                    readPhone(phoneFields),
                     premiumCheck.isChecked());
-            applyOnlineStatusSelection(userId, statusGroup, minutesEdit,
-                    onlineRadioId, recentlyRadioId, minutesRadioId);
+            applyStatusSelection(userId, statusSelection);
             dialog.dismiss();
             startAvatarPick(fragment, 0, userId, null, onDone);
         });
@@ -2497,10 +2714,9 @@ public class LocalMode {
                     firstNameEdit.getText().toString(),
                     lastNameEdit.getText().toString(),
                     usernameEdit.getText().toString(),
-                    phoneEdit.getText().toString(),
+                    readPhone(phoneFields),
                     premiumCheck.isChecked());
-            applyOnlineStatusSelection(userId, statusGroup, minutesEdit,
-                    onlineRadioId, recentlyRadioId, minutesRadioId);
+            applyStatusSelection(userId, statusSelection);
             dialog.dismiss();
             showEmojiStatusPicker(fragment, userId, onDone);
         });
@@ -3322,6 +3538,25 @@ public class LocalMode {
         return 0;
     }
 
+    // round5：图标/头像设完立刻显示的保险。真机实证设完回主页仍
+    // 旧星标、大退重进才新：通知发出时列表页可能正 paused
+    // （updateVisibleRows 直接 return），或图标 document 还没喂进
+    // fetcher、格子先按星标画下后无人再刷。故除即时通知外，
+    // 350ms/1200ms 各重发一轮，覆盖回列表与 fetcher 就绪两个
+    // 时点；重发只是刷新通知，不改数据，无副作用。
+    private void postDelayedInterfaceRefresh(final int mask, final TLRPC.User user) {
+        for (long delay : new long[]{350, 1200}) {
+            AndroidUtilities.runOnUIThread(() -> {
+                if (user != null) {
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(
+                            NotificationCenter.userEmojiStatusUpdated, user);
+                }
+                NotificationCenter.getInstance(currentAccount).postNotificationName(
+                        NotificationCenter.updateInterfaces, mask);
+            }, delay);
+        }
+    }
+
     public boolean setUserEmojiStatus(long userId, long docId) {
         try {
             MessagesController controller = MessagesController.getInstance(currentAccount);
@@ -3358,9 +3593,11 @@ public class LocalMode {
                 if (iconDocument != null) {
                     ArrayList<TLRPC.Document> iconDocuments = new ArrayList<>();
                     iconDocuments.add(iconDocument);
-                    AndroidUtilities.runOnUIThread(() ->
-                            AnimatedEmojiDrawable.getDocumentFetcher(currentAccount)
-                                    .processDocuments(iconDocuments));
+                    // round5：同步喂 fetcher（本方法在主线程被调），
+                    // 旧版 runOnUIThread 排队在通知之后，格子收到
+                    // 通知时 document 未就绪先画星标且不再刷。
+                    AnimatedEmojiDrawable.getDocumentFetcher(currentAccount)
+                            .processDocuments(iconDocuments);
                 }
             }
             NotificationCenter.getInstance(currentAccount).postNotificationName(
@@ -3369,6 +3606,12 @@ public class LocalMode {
                     NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_EMOJI_STATUS
                     | MessagesController.UPDATE_MASK_NAME);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            if (userId == selfId()) {
+                NotificationCenter.getInstance(currentAccount).postNotificationName(
+                        NotificationCenter.currentUserPremiumStatusChanged);
+            }
+            postDelayedInterfaceRefresh(MessagesController.UPDATE_MASK_EMOJI_STATUS
+                    | MessagesController.UPDATE_MASK_NAME, user);
             return true;
         } catch (Exception e) {
             return false;
@@ -3630,9 +3873,30 @@ public class LocalMode {
      * 导入入口不在原生界面内，移至 showIconImportMenu
      * （改资料对话框「导入图标包」钮 + 设置页行）。
      */
+    public interface LongCallback {
+        void accept(long value);
+    }
+
     public void showEmojiStatusPicker(BaseFragment fragment, long targetUserId, Runnable onDone) {
+        TLRPC.User target = MessagesController.getInstance(currentAccount).getUser(targetUserId);
+        long currentDocId = target != null ? getEmojiStatusDocId(target.emoji_status) : 0;
+        showEmojiStatusPickerForResult(fragment, currentDocId, docId -> {
+            setUserEmojiStatus(targetUserId, docId);
+            if (onDone != null) {
+                onDone.run();
+            }
+        });
+    }
+
+    // round5：回调版选择器（新建联系人时人还没建，先选图标存
+    // docId，添加时一并落盘）。打开法与 round4 完全一致。
+    public void showEmojiStatusPickerForResult(BaseFragment fragment, long currentDocId,
+                                               LongCallback callback) {
         Activity activity = fragment != null ? fragment.getParentActivity() : null;
         if (activity == null) {
+            if (callback != null) {
+                callback.accept(currentDocId);
+            }
             return;
         }
         // round4：点下去立刻开，绝不等种子播种。旧版未播完先等
@@ -3651,10 +3915,9 @@ public class LocalMode {
         mediaDataController.getStickerSet(new TLRPC.TL_inputStickerSetEmojiDefaultStatuses(), false);
         mediaDataController.fetchEmojiStatuses(0, true);
         mediaDataController.fetchEmojiStatuses(1, true);
-        TLRPC.User target = MessagesController.getInstance(currentAccount).getUser(targetUserId);
-        long currentDocId = target != null ? getEmojiStatusDocId(target.emoji_status) : 0;
         final SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow[] popup =
                 new SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow[1];
+        final boolean[] pickerSelected = new boolean[1];
         // round4：接法逐项对齐官方 ProfileActivity.showStatusSelect：
         // emojiX 给弹窗内气泡尖的横坐标（旧版传 null 无尖），
         // 下面用 showAsDropDown 打开（旧版 showAtLocation 是卡死
@@ -3673,18 +3936,25 @@ public class LocalMode {
             @Override
             protected void onEmojiSelected(View view, Long documentId, TLRPC.Document document,
                                            TL_stars.TL_starGiftUnique gift, Integer until) {
-                setUserEmojiStatus(targetUserId, documentId != null ? documentId : 0);
+                pickerSelected[0] = true;
                 if (popup[0] != null) {
                     popup[0].dismiss();
                 }
-                if (onDone != null) {
-                    onDone.run();
+                if (callback != null) {
+                    callback.accept(documentId != null ? documentId : 0);
                 }
             }
         };
         picker.setSelected(currentDocId != 0 ? currentDocId : null);
         popup[0] = new SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow(
                 picker, LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT);
+        // round5：没选直接关选择器也要回调（新建表单藏起等它，
+        // 不回调表单回不来）；已选时 onEmojiSelected 先置位防重入。
+        popup[0].setOnDismissListener(() -> {
+            if (!pickerSelected[0] && callback != null) {
+                callback.accept(currentDocId);
+            }
+        });
         View anchor = fragment.getFragmentView();
         if (anchor == null) {
             anchor = activity.getWindow().getDecorView();

@@ -7050,6 +7050,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 viewPages[a].dialogsAdapter.notifyDataSetChanged();
             }
         }
+        // round5：回列表时顶栏自己会员图标按当前资料重刷，
+        // 不等下一次通知（设图标时本页 paused 会漏通知）。
+        updateStatus(UserConfig.getInstance(currentAccount).getCurrentUser(), false);
         if (resortAfterTopicsPending) {
             resortAfterTopicsPending = false;
             getMessagesController().sortDialogs(null);
@@ -11022,6 +11025,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             checkSuggestClearDatabase();
         } else if (id == NotificationCenter.userEmojiStatusUpdated) {
             updateStatus((TLRPC.User) args[0], true);
+            // round5：该通知旧版只刷顶栏自己状态，联系人列表行
+            // 不刷——设完会员图标回主页仍旧星标。列表行一并刷。
+            updateVisibleRows(MessagesController.UPDATE_MASK_EMOJI_STATUS
+                    | MessagesController.UPDATE_MASK_NAME);
         } else if (id == NotificationCenter.currentUserPremiumStatusChanged) {
             updateStatus(UserConfig.getInstance(account).getCurrentUser(), true);
             updateStoriesPosting();
@@ -13473,75 +13480,12 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 .show();
     }
 
-    // 「新建联系人」表单（phase2 调试模式）：名字/用户名/手机号/会员/头像，
-    // 建时当场设；添加后立刻进列表（ensureDialog 内存+库双同步，一期路径）。
-    private android.net.Uri localNewContactAvatarUri;
-
+    // 「新建联系人」表单：round5 起统一走 LocalMode 共用表单
+    // （名字/用户名/区号+手机号/会员/在线状态/会员图标/头像，
+    // 新建一次设完；ensureDialog 已在 addLocalContact 内）。
     private void showLocalNewContactDialog() {
-        Context context = getParentActivity();
-        if (context == null) {
-            return;
-        }
-        localNewContactAvatarUri = null;
-        LinearLayout layout = new LinearLayout(context);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(20);
-        layout.setPadding(pad, pad / 2, pad, 0);
-        final EditText nameEdit = new EditText(context);
-        nameEdit.setHint("名字");
-        layout.addView(nameEdit);
-        final EditText usernameEdit = new EditText(context);
-        usernameEdit.setHint("用户名（可空）");
-        layout.addView(usernameEdit);
-        final EditText phoneEdit = new EditText(context);
-        phoneEdit.setHint("手机号（可空）");
-        phoneEdit.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
-        layout.addView(phoneEdit);
-        final CheckBox premiumCheck = new CheckBox(context);
-        premiumCheck.setText("会员（Premium 星标）");
-        layout.addView(premiumCheck);
-        final android.widget.Button avatarButton = new android.widget.Button(context);
-        avatarButton.setText("选择头像（可空）");
-        layout.addView(avatarButton);
-        android.widget.ScrollView scrollView = new android.widget.ScrollView(context);
-        scrollView.addView(layout);
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(context)
-                .setTitle("新建联系人")
-                .setView(scrollView)
-                .setPositiveButton("添加", (d, which) -> {
-                    String name = nameEdit.getText().toString().trim();
-                    if (name.length() == 0) {
-                        return;
-                    }
-                    org.telegram.messenger.local.LocalMode localMode =
-                            org.telegram.messenger.local.LocalMode.getInstance(currentAccount);
-                    long newUserId = localMode.addLocalContact(name, premiumCheck.isChecked(), 0);
-                    localMode.updateUserProfile(newUserId, name, null,
-                            usernameEdit.getText().toString(), phoneEdit.getText().toString(), null);
-                    if (localNewContactAvatarUri != null) {
-                        localMode.setUserAvatarFromUri(newUserId, localNewContactAvatarUri);
-                        localNewContactAvatarUri = null;
-                    }
-                    // 让新联系人立刻出现在对话列表（空对话），并给用户一个明确反馈。
-                    localMode.ensureDialog(newUserId);
-                    android.widget.Toast.makeText(context, "已添加联系人：" + name, android.widget.Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("取消", null)
-                .create();
-        avatarButton.setOnClickListener(v -> {
-            // 选图会盖住表单：先藏起对话框，选完回来再显示，表单内容不丢。
-            dialog.hide();
-            org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
-                    .startAvatarPick(this, 2, 0, uri -> {
-                        localNewContactAvatarUri = uri;
-                        avatarButton.setText("头像已选（点此重选）");
-                    }, () -> {
-                        if (!dialog.isShowing()) {
-                            dialog.show();
-                        }
-                    });
-        });
-        dialog.show();
+        org.telegram.messenger.local.LocalMode.getInstance(currentAccount)
+                .showAddContactDialog(this, null, null);
     }
 
     // 「本地助手」（phase2 调试模式）：改自己的个人信息——昵称/姓氏/用户名/
